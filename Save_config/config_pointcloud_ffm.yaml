@@ -10,7 +10,7 @@
 # Work as baseline for later PDE coherence calculation
 #----------------------------------------------------------
 
-Demo_Num: 21
+Demo_Num: 40
 device_ids: [0]
 
 # `data:` may point at an .h5 file (combustion point cloud) OR a directory of
@@ -21,9 +21,38 @@ device_ids: [0]
 #   Emulsion:    data: "Dataset/data_half_885"          FIELD_NAMES: ["phi","w","vx","vy"]
 # When switching datasets, also update FIELD_NAMES below (and cond_fields / n_obs
 # lists further down) to match the new field set.
+#
+# FIELD_NAMES also selects a SUBSET for the emulsion dataset: the loader builds
+# the channel dimension from exactly these names, in this order. The vorticity w
+# is determined by (vx, vy) and so is not an independent field -- it is dropped
+# from training here and rebuilt at reconstruction time via derived_fields
+# below. To train the old 4-channel baseline again, restore
+# ["phi", "w", "vx", "vy"], set cond_fields to [2, 3], and clear derived_fields
+# to [] (a field cannot be both trained and derived). Remember that cond_fields
+# are positional indices into this list.
 data: "Dataset/data_half_885"
-FIELD_NAMES: ["phi", "w", "vx", "vy"] # combusting: ["CH4", "CO", "T", "U_1", "p"]
+FIELD_NAMES: ["phi", "vx", "vy"] # 4-field baseline: ["phi","w","vx","vy"]; combusting: ["CH4","CO","T","U_1","p"]
 save_dir: "Save_TrainedModel/ffm_tc_pointcloud"
+
+# ----------------------------------------------------------
+# Derived (diagnostic) fields
+# ----------------------------------------------------------
+# Fields rebuilt from the trained channels AFTER sampling, so the model never
+# trains on them. w is recomputed from the reconstructed (vx, vy) as
+# w = dvx/dy - dvy/dx -- the sign convention of the stored field -- and gets its
+# own reconstruction plot and normalized-L2 metric alongside the trained fields.
+# Truth and reconstruction go through the identical operator, so the reported
+# error measures the model rather than the derivative scheme. Derived fields are
+# deliberately excluded from the multi-field coherence/topology metrics: adding
+# a channel that is a function of two others would reintroduce exactly the
+# redundancy that dropping w from FIELD_NAMES removes.
+#   [] or null disables. Supported names: w (aliases: omega, vorticity, curl).
+derived_fields: ["w"]
+# "spectral" matches the pseudo-spectral solver that produced this dataset and
+# reproduces the stored w to ~1e-6 relative error, but it assumes a periodic
+# domain and amplifies high-wavenumber reconstruction noise. "gradient" uses
+# second-order finite differences instead (~4e-3 against the stored w).
+derived_field_method: "spectral"
 
 seed : 42
 epochs : 10000
@@ -137,14 +166,17 @@ save_every : 500         # Saving reconstruction visualizations after save_every
 n_steps_generation : 32  # Fallback single reconstruction NFE if benchmark_n_steps is omitted.
 
 # Setting up the conditioning process
-# Combustion (Merged_CH4COTU1P): 0:CH4, 1:CO, 2:T, 3:U_1, 4:p
-# Emulsion  (data_half_885):     0:phi, 1:w,  2:vx, 3:vy   -> [2, 3] conditions on vx, vy
-cond_fields :   [2, 3]
-n_obs_min_list: [192, 192]  # Per-field minimum sensors. Length 1 broadcasts to all cond_fields.
-n_obs_max_list: [384, 384]  # Per-field maximum sensors. Length 1 broadcasts to all cond_fields.
+# cond_fields are POSITIONAL indices into FIELD_NAMES, so they shift with the
+# field set:
+#   Combustion (Merged_CH4COTU1P): 0:CH4, 1:CO, 2:T, 3:U_1, 4:p
+#   Emulsion 4-field ["phi","w","vx","vy"]: 0:phi, 1:w, 2:vx, 3:vy -> [2, 3] = vx, vy
+#   Emulsion 3-field ["phi","vx","vy"]:     0:phi, 1:vx, 2:vy      -> [1, 2] = vx, vy
+cond_fields :   [1, 2]    # vx, vy
+n_obs_min_list: [64, 64]  # Per-field minimum sensors. Length 1 broadcasts to all cond_fields.
+n_obs_max_list: [128, 128]  # Per-field maximum sensors. Length 1 broadcasts to all cond_fields.
 
 vis_cond_fields:            # help="Visualization conditioned fields. Defaults to cond_fields if None
-vis_n_obs_list: [256, 256]  # Visualization exact sensors per field. Defaults to n_obs_max_list.
+vis_n_obs_list: [128, 128]  # Visualization exact sensors per field. Defaults to n_obs_max_list.
 
 # ===== Rectified Flow generation controls =====
 ode_solver : "euler"

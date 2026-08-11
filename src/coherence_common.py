@@ -9,12 +9,15 @@ primitives they have in common so there is a single source of truth for:
   ``compute_adjacency_matrix``),
 - the shared 2D grid + off-diagonal reduction used by the rasterized
   multiparameter invariants (``_regular_grid`` / ``_offdiag_mean``),
-- the deterministic fan of monotone slice lines used by both fibered
-  implementations (``_fibered_line_fan``), and
+- the fan of monotone slice lines used by both fibered implementations, either
+  evenly spaced or randomly drawn (``_fibered_line_fan``), and
 - the "detach the combinatorics, keep the geometry" machinery that makes the
   single-parameter persistence and fibered-barcode distances autograd
   differentiable (``_base_simplices`` / ``_lower_star_generators`` /
-  ``_lower_star_diagram_tensor`` / ``_diagram_wasserstein_diff``).
+  ``_lower_star_diagram_tensor`` / ``_diagram_wasserstein_diff``), and
+- the cubical counterpart of that machinery for datasets that live on a regular
+  grid (``_base_cubical`` / ``_cubical_generators`` /
+  ``compute_cubical_adjacency_matrix``), shared by the ``*_dist_cubical`` modes.
 """
 
 from __future__ import annotations
@@ -103,7 +106,7 @@ def _offdiag_mean(mat: torch.Tensor) -> torch.Tensor:
 
 
 # -----------------------------------------------------------------------------
-# Deterministic fan of monotone slice lines (shared by both fibered variants)
+# Fan of monotone slice lines (shared by both fibered variants)
 # -----------------------------------------------------------------------------
 
 def _fibered_line_fan(
@@ -111,21 +114,39 @@ def _fibered_line_fan(
     vj_all: np.ndarray,
     num_lines: int,
     angle_margin: float = 0.12,
+    rng: Optional[np.random.Generator] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Deterministic fan of monotone slice lines covering the (field_i, field_j) box.
+    """Fan of monotone slice lines covering the (field_i, field_j) box.
 
     Returns ``(basepoints, directions)`` each of shape (num_lines, 2). All lines
     share the lower-left corner of the combined value box as their basepoint (so
     every simplex enters at a non-negative line parameter and no feature is
     missed) and fan out over strictly-positive directions -- the family of
     monotone lines whose restricted 1-parameter barcodes are the *fibered
-    barcodes*. Angles are spaced in ``(angle_margin, 1 - angle_margin) * pi/2`` so
-    both direction coordinates stay strictly positive (a multipers requirement).
+    barcodes*. Angles live in ``(angle_margin, 1 - angle_margin) * pi/2`` so both
+    direction coordinates stay strictly positive (a multipers requirement).
+
+    ``rng`` selects how those angles are placed inside that interval:
+
+    - ``None`` (default): the deterministic fan, angles evenly spaced by
+      ``linspace``. Every call returns the same lines, so the resulting distance
+      is a fixed function of the fields -- what evaluation and diagnostics want.
+    - a :class:`numpy.random.Generator`: ``num_lines`` angles drawn uniformly at
+      random from the interval (returned sorted, so the line ordering still runs
+      from the field_i axis to the field_j axis). The distance becomes a
+      stochastic estimate of the same sliced matching distance, re-drawn on every
+      call -- the training-time option, where fresh fibers each step sample the
+      whole monotone family rather than a fixed grid of it.
     """
     lo_i = float(np.min(vi_all))
     lo_j = float(np.min(vj_all))
     n = max(int(num_lines), 1)
-    angles = np.linspace(float(angle_margin), 1.0 - float(angle_margin), n) * (np.pi / 2.0)
+    margin = float(angle_margin)
+    if rng is None:
+        frac = np.linspace(margin, 1.0 - margin, n)
+    else:
+        frac = np.sort(rng.uniform(margin, 1.0 - margin, size=n))
+    angles = frac * (np.pi / 2.0)
     directions = np.stack([np.cos(angles), np.sin(angles)], axis=1).astype(np.float64)
     basepoints = np.tile(np.array([lo_i, lo_j], dtype=np.float64), (n, 1))
     return np.ascontiguousarray(basepoints), np.ascontiguousarray(directions)
@@ -361,3 +382,204 @@ def _diagram_wasserstein_diff(
         return dgm_gen.new_zeros(())
     total = torch.cat(terms).sum()
     return total ** (1.0 / order)
+
+
+# -----------------------------------------------------------------------------
+# Cubical (regular-grid) counterpart of the lower-star machinery
+# -----------------------------------------------------------------------------
+#
+# The Alpha complex above is the right structure for scattered points, but a poor
+# one for data that already lives on a regular grid (the active-emulsion
+# ``run_*.npz`` dataset is 128x128). On a perfectly regular grid the Delaunay
+# triangulation underlying the Alpha complex is degenerate -- every grid square
+# has four cocircular corners, so the diagonal chosen to split it is an arbitrary
+# tie-break -- and the resulting barcodes inherit that arbitrary connectivity. The
+# cubical complex is the canonical structure for gridded scalar fields: vertices
+# are grid points, edges join axis-neighbors, squares fill the cells, and nothing
+# is tie-broken. It is also markedly cheaper: no Delaunay construction, and one
+# reduction at 128x128 costs roughly 17 ms against roughly 49 ms for the Alpha
+# complex (which additionally has to push ~10^5 per-simplex filtration values back
+# into a GUDHI simplex tree from Python on every call).
+#
+# ``_base_cubical`` / ``_cubical_generators`` mirror ``_base_simplices`` /
+# ``_lower_star_generators`` exactly -- same roles, same return contract -- so the
+# two backends are interchangeable and ``_lower_star_diagram_tensor`` /
+# ``_diagram_wasserstein_diff`` are reused unchanged by both.
+
+
+class _CubicalGrid(NamedTuple):
+    """Regular-grid layout recovered from a point cloud's coordinates.
+
+    ``shape`` is the extent of the grid along each *non-degenerate* coordinate
+    axis, ordered by axis (so a 2D field embedded in 3D with a constant z-plane,
+    the layout used by both datasets here, yields a 2-tuple). ``grid_to_point``
+    maps a row-major grid cell to the index of the point occupying it, and
+    ``point_to_grid`` is its inverse. The two permutations are what let the
+    cubical persistence -- which is computed in grid order -- report its
+    generators back in the caller's point order, so the differentiable diagram
+    assembly can gather straight from the live ``(N,)`` field tensor.
+    """
+
+    shape: Tuple[int, ...]
+    grid_to_point: np.ndarray
+    point_to_grid: np.ndarray
+
+
+def _base_cubical(coords: torch.Tensor, decimals: int = 6) -> _CubicalGrid:
+    """Recover the regular-grid layout of ``coords`` for the cubical complex.
+
+    The counterpart of :func:`_base_simplices`: the layout depends only on the
+    (fixed) point coordinates, so callers build it **once** and reuse it across
+    every field, slice line and homological degree.
+
+    Each axis is min-max normalized and rounded to ``decimals`` before its unique
+    values are taken, so floating-point noise in the stored coordinates cannot
+    split one grid line into several distinct values, and axes with a single
+    unique value (the constant z-plane that both datasets use to embed their 2D
+    grids in 3D coordinates) are dropped. The per-axis ranks then give a
+    row-major cell index per point; requiring that index to be a permutation of
+    ``range(N)`` verifies that the points really do form a complete
+    tensor-product grid with exactly one point per cell.
+
+    Raises:
+        ValueError: if ``coords`` is not a complete regular tensor-product grid,
+            in which case the Alpha-complex backend is the applicable one.
+    """
+    pts = torch.squeeze(coords).detach().cpu().to(torch.float64).numpy()
+    if pts.ndim == 1:
+        pts = pts[:, None]
+    if pts.ndim != 2:
+        raise ValueError(f"coords must be (N, D); got shape {tuple(pts.shape)}.")
+
+    n_points = int(pts.shape[0])
+    shape: List[int] = []
+    ranks: List[np.ndarray] = []
+    for axis in range(pts.shape[1]):
+        column = pts[:, axis]
+        lo = float(column.min())
+        span = float(column.max()) - lo
+        if span <= 0.0:
+            continue  # degenerate axis: a constant coordinate carries no grid direction
+        quantized = np.round((column - lo) / span, decimals)
+        unique = np.unique(quantized)
+        if unique.size <= 1:
+            continue
+        shape.append(int(unique.size))
+        ranks.append(np.searchsorted(unique, quantized))
+
+    if not shape:
+        raise ValueError(
+            "The cubical backend requires gridded coordinates, but every coordinate "
+            "axis is constant."
+        )
+    if int(np.prod(shape)) != n_points:
+        raise ValueError(
+            f"The cubical backend requires a complete tensor-product grid: the unique "
+            f"coordinate values per axis give a {tuple(shape)} grid "
+            f"({int(np.prod(shape))} cells) but there are {n_points} points. Use the "
+            f"Alpha-complex mode for scattered point clouds."
+        )
+
+    point_to_grid = np.ravel_multi_index(tuple(ranks), tuple(shape)).astype(np.int64)
+    grid_to_point = np.argsort(point_to_grid, kind="stable").astype(np.int64)
+    if not np.array_equal(point_to_grid[grid_to_point], np.arange(n_points)):
+        raise ValueError(
+            "The cubical backend requires exactly one point per grid cell, but the "
+            f"detected {tuple(shape)} grid has duplicate/empty cells. Use the "
+            "Alpha-complex mode for scattered point clouds."
+        )
+    return _CubicalGrid(tuple(shape), grid_to_point, point_to_grid)
+
+
+def _cubical_generators(
+    values_np: np.ndarray,
+    grid: _CubicalGrid,
+    dims: Sequence[int],
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Vertex generators of the cubical lower-star persistence of ``values_np``.
+
+    The cubical analogue of :func:`_lower_star_generators`, with the same return
+    contract so the two backends are interchangeable. The field is permuted into
+    grid order and handed to GUDHI as *vertex* filtration values (the
+    V-construction: every non-vertex cell takes the max over its vertices, which
+    is exactly the lower-star convention); persistence is computed once and the
+    pairs for every requested degree in ``dims`` are read off that single
+    reduction, so H0 and H1 cost one reduction rather than two.
+
+    GUDHI interprets a flat cell array in Fortran order, so the C-order grid
+    layout is declared with its shape reversed -- the convention used by GUDHI's
+    own differentiable cubical layer. The returned vertex indices then index the
+    C-order grid array and are mapped back to point indices through
+    ``grid.grid_to_point``.
+
+    Returns one ``(finite, essential)`` pair per entry of ``dims`` (in order):
+
+        - ``finite``: integer array (n, 2) of the (birth vertex, death vertex)
+          *point* indices of the finite bars,
+        - ``essential``: integer array (k,) of the birth-vertex point indices of
+          the essential (never-dying) bars.
+
+    As in the Alpha-complex backend everything here is purely combinatorial: it
+    runs on the *detached* field values and carries no gradient; the caller turns
+    the returned indices back into differentiable coordinates by gathering from
+    the live tensor with :func:`_lower_star_diagram_tensor`.
+    """
+    cells = np.ascontiguousarray(values_np[grid.grid_to_point], dtype=np.float64)
+    cc = gudhi.CubicalComplex(vertices=cells, dimensions=grid.shape[::-1])
+    cc.compute_persistence(homology_coeff_field=2, min_persistence=0)
+    finite_by_dim, essential_by_dim = cc.vertices_of_persistence_pairs()
+
+    g2p = grid.grid_to_point
+    out: List[Tuple[np.ndarray, np.ndarray]] = []
+    for dim in dims:
+        if 0 <= dim < len(finite_by_dim) and len(finite_by_dim[dim]):
+            finite = g2p[np.asarray(finite_by_dim[dim], dtype=np.int64).reshape(-1, 2)]
+        else:
+            finite = np.zeros((0, 2), dtype=np.int64)
+        if 0 <= dim < len(essential_by_dim) and len(essential_by_dim[dim]):
+            essential = g2p[np.asarray(essential_by_dim[dim], dtype=np.int64).reshape(-1)]
+        else:
+            essential = np.zeros((0,), dtype=np.int64)
+        out.append((finite, essential))
+    return out
+
+
+def compute_cubical_adjacency_matrix(coords: torch.Tensor) -> csr_matrix:
+    """Grid adjacency matrix of a regular point cloud (the cubical 1-skeleton).
+
+    The counterpart of :func:`compute_adjacency_matrix`, which returns the edges
+    of the Alpha complex. Here every point is joined to its axis-neighbors on the
+    grid recovered by :func:`_base_cubical` -- 4-connectivity in 2D -- which is
+    exactly the edge set the cubical persistence reduces over, so connected
+    components drawn from this matrix match the H0 bars the cubical distances
+    actually measure.
+
+    Args:
+        coords (torch.Tensor): The coordinates of the points, shape (N, D); must
+            form a complete regular grid.
+
+    Returns:
+        csr_matrix: Symmetric (N, N) adjacency matrix in point index space.
+    """
+    grid = _base_cubical(coords)
+    n_points = int(grid.grid_to_point.shape[0])
+    cells = np.arange(n_points, dtype=np.int64)
+    multi_index = np.unravel_index(cells, grid.shape)
+
+    rows: List[np.ndarray] = []
+    cols: List[np.ndarray] = []
+    for axis, extent in enumerate(grid.shape):
+        # Row-major stride: how far the flat cell index moves per step along `axis`.
+        stride = int(np.prod(grid.shape[axis + 1:])) if axis + 1 < len(grid.shape) else 1
+        interior = multi_index[axis] < extent - 1
+        lo = grid.grid_to_point[cells[interior]]
+        hi = grid.grid_to_point[cells[interior] + stride]
+        rows += [lo, hi]
+        cols += [hi, lo]
+
+    if not rows:
+        return csr_matrix((n_points, n_points), dtype=np.uint8)
+    row_idx = np.concatenate(rows)
+    col_idx = np.concatenate(cols)
+    data = np.ones(row_idx.shape[0], dtype=np.uint8)
+    return csr_matrix((data, (row_idx, col_idx)), shape=(n_points, n_points))

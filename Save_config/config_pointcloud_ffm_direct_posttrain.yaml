@@ -20,7 +20,7 @@
 # A) NEW run identity and device
 # ==========================================================
 # Demo_Num controls the new output folder, not the source checkpoint.
-Demo_Num: 27
+Demo_Num: 41
 device_ids: [0]
 save_dir: "Save_TrainedModel/ffm_tc_pointcloud"
 
@@ -46,7 +46,7 @@ initialization: "pretrained"
 
 # Use either explicit pretrained_run_dir OR pretrained_source_Demo_Num.
 # Explicit pretrained_run_dir wins.
-pretrained_run_dir: "Save_TrainedModel/ffm_tc_pointcloud_DemoN17_20260610_183807"
+pretrained_run_dir: "Save_TrainedModel/ffm_tc_pointcloud_DemoN21_20260714_224336"
 pretrained_source_Demo_Num: null
 pretrained_checkpoint: "best"      # usually "best" or "last"
 pretrained_load_optimizer: false   # normally false for post-training
@@ -70,6 +70,16 @@ lr : 5.0e-5
 weight_decay : 1.0e-6
 num_workers : 4
 
+# Linear LR warmup over the first N optimizer steps (0 disables).
+# Recommended for pretrained restarts: pretrained_load_optimizer=false means Adam
+# starts with zero moment estimates, so its first updates are ~lr in *every*
+# coordinate regardless of gradient scale. That knocks a converged model off its
+# optimum before the second moment calibrates, which shows up as a data-loss jump
+# in epoch 1 that later epochs never fully recover.
+# Set to a few hundred steps (one epoch is ~len(train_loader) steps).
+lr_warmup_steps: 0
+lr_warmup_start_factor: 0.01   # LR multiplier at step 1, ramps linearly to 1.0
+
 # Fresh fraction of the training split used each epoch.
 # 1.0 = full training split. Lower values reduce coherence rollout cost.
 train_ratio_downsample: 0.50
@@ -81,7 +91,7 @@ train_ratio_downsample: 0.50
 # weighted_sum mode uses:
 #   data_loss_weight * L_RF + coherence_loss_weight * L_coherence
 direct_coherence_enabled: true
-data_loss_weight: 40.0
+data_loss_weight: 1.0
 coherence_loss_weight: 1.0
 
 # Optional linear warmup after coherence_start_epoch. 0 disables warmup.
@@ -103,9 +113,9 @@ coherence_interval_rescale: false
 # coherence_downsample:
 #   true  = uniformly use at most coherence_n_points per selected field
 #   false = use the full point set; coherence_n_points is ignored
-coherence_batch_size: 2
-coherence_downsample: true
-coherence_n_points: 256
+coherence_batch_size: 1
+coherence_downsample: false
+coherence_n_points: 512
 
 
 # ==========================================================
@@ -165,8 +175,8 @@ coherence_use_denorm: false
 topo_enabled: true
 topo_self_weight_deg0: 1.0
 topo_self_weight_deg1: 1.0
-topo_mutual_weight_deg0: 1.0
-topo_mutual_weight_deg1: 1.0
+topo_mutual_weight_deg0: 0.5
+topo_mutual_weight_deg1: 0.5
 topo_channel_weights: null  # optional list of per-channel weights for the self term
 
 # true = average sublevel and superlevel (negated-field) filtrations for every
@@ -176,12 +186,44 @@ topo_include_superlevel: true
 # Single-parameter persistence self term (persistence_dist).
 topo_persistence_order: 1.0 # Wasserstein order
 
-# Fibered-barcode mutual term (fibered_dist). num_directions sets the number of
-# directions in the fibered barcode fan (shared by both degrees).
-topo_fibered_num_directions: 16
+# Fibered-barcode mutual term (fibered_dist). num_directions sets how many slice
+# lines the barcode matching cost is averaged over (shared by both degrees).
+topo_fibered_num_directions: 4
+
+# topo_fibered_line_sampling picks WHICH slice lines those are:
+#   "fan"    = fixed, evenly-spaced fan of monotone lines. Every step matches
+#              barcodes along the same directions, so the mutual term is a
+#              deterministic function of the fields and is directly comparable to
+#              the evaluation diagnostics (which always use the fan).
+#   "random" = topo_fibered_num_directions fibers drawn uniformly at random from
+#              the monotone family, independently per field pair and re-drawn on
+#              every call. Same expected distance, unbiased but noisier per step;
+#              over training the model sees the whole family of directions rather
+#              than a fixed grid of it. Cost per step is unchanged (still
+#              num_directions reductions), so a smaller num_directions plus
+#              "random" is the cheap way to keep coverage.
+# topo_fibered_line_seed seeds that draw; null inherits the run `seed` above, so
+# a random-fiber run is still reproducible.
+topo_fibered_line_sampling: "random"   # choices: "fan", "random"
+topo_fibered_line_seed: null
 
 # false = normalized model space. true = physical units using dataset mean/std.
 topo_use_denorm: false
+
+# Complex both topological terms are built on.
+#   alpha   = Alpha complex of the point cloud (persistence_dist / fibered_dist).
+#             Works for any geometry; the safe default.
+#   cubical = cubical complex of the regular grid (persistence_dist_cubical /
+#             fibered_dist_cubical). Requires gridded coords such as the 128x128
+#             active-emulsion data (Dataset/data_half_885), where it is the
+#             canonical choice -- the Alpha complex would split each grid square
+#             along an arbitrarily tie-broken diagonal -- and is also faster
+#             (~3x on the mutual term, ~9x on the self term at 128x128).
+# Both terms share the setting; mixing complexes across terms is not meaningful.
+# NOTE: 'cubical' needs the complete grid, so it requires coherence_downsample:
+# false (a random subset of coherence_n_points is not a tensor-product grid).
+# Training raises at startup if the two settings conflict.
+topo_filtration_complex: cubical
 
 
 # ==========================================================
@@ -201,7 +243,7 @@ config_missing_behavior: "error"  # choices: "error", "weighted_sum"
 # Used only by gradient_balance_mode: "config" as extra multipliers on top of
 # data_loss_weight and the scheduled/warmed-up coherence_loss_weight.
 config_data_grad_scale: 1.0
-config_coherence_grad_scale: 0.50
+config_coherence_grad_scale: 0.01
 
 
 # ==========================================================
@@ -304,6 +346,9 @@ rff_lengthscale : 0.15
 # M) Sparse conditioning / validation fallback values
 # ==========================================================
 # Field ids: 0=CH4, 1=CO, 2=T, 3=U_1, 4=p.
+# NOTE: with pretrained_use_source_base_config=true these (and FIELD_NAMES/data)
+# are inherited from the source run, so post-training a 3-field emulsion model
+# picks up FIELD_NAMES ["phi","vx","vy"] and cond_fields [1, 2] automatically.
 cond_fields :   [2]
 n_obs_min_list: [256]
 n_obs_max_list: [256]
@@ -311,8 +356,15 @@ n_obs_max_list: [256]
 vis_cond_fields: [2]
 vis_n_obs_list: [256]
 
+# Diagnostic fields rebuilt from the trained channels at reconstruction time.
+# NOT inherited from the source run -- it is a reporting choice, so set it here.
+# Use ["w"] when post-training an emulsion model whose FIELD_NAMES omit w, and
+# [] for the combustion dataset (which has no vx/vy to derive from).
+derived_fields: []
+derived_field_method: "spectral"
+
 eval_every : 5
-save_every : 500
+save_every : 200   # controls reconstruction-image cadence (epoch % save_every == 0), not checkpointing
 n_steps_generation : 32
 ode_solver : "euler"          # choices: "euler", "heun"
 benchmark_n_steps : [2, 4, 8]

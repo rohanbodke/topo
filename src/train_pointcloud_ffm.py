@@ -32,8 +32,11 @@ from tqdm import tqdm
 from datetime import datetime
 
 from helpers import (
+    DERIVED_FIELD_METHODS,
+    DERIVED_FIELD_SOURCES,
     TurbulentCombustionH5Dataset,
     build_pointcloud_dataset,
+    validate_derived_fields,
     validate_regular_grid_compatibility,
     visualize_reconstruction,
     build_sparse_condition,
@@ -81,6 +84,15 @@ def parse_args():
                    default="Dataset/Merged_CH4COTU1P.h5")
     p.add_argument("--FIELD-NAMES", "--FIELD_NAMES", dest="FIELD_NAMES", nargs="+", default=None)
     p.add_argument("--field-names", dest="field_names", nargs="+", default=None)
+    p.add_argument("--derived-fields", dest="derived_fields", nargs="+", default=None,
+                   help=("Diagnostic fields rebuilt from the trained channels at "
+                         "reconstruction time, e.g. w (vorticity from vx, vy). They are "
+                         "plotted and scored but never trained on."))
+    p.add_argument("--derived-field-method", dest="derived_field_method", type=str,
+                   default="spectral", choices=list(DERIVED_FIELD_METHODS),
+                   help=("Derivative operator for derived fields. 'spectral' matches the "
+                         "pseudo-spectral emulsion solver (periodic); 'gradient' uses "
+                         "second-order finite differences."))
     p.add_argument("--save-dir", type=str, 
                    default=f"Save_TrainedModel/ffm_tc_pointcloud")
     p.add_argument("--RELOAD", action="store_true",
@@ -109,6 +121,13 @@ def parse_args():
     p.add_argument("--epochs", type=int, default=1000)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--lr-warmup-steps", dest="lr_warmup_steps", type=int, default=0,
+                   help="Linear LR warmup over this many optimizer steps (0 disables). "
+                        "Mainly for pretrained restarts: Adam starts with zero moment "
+                        "estimates, so its first steps are ~lr in every coordinate and "
+                        "can knock a converged model off its optimum.")
+    p.add_argument("--lr-warmup-start-factor", dest="lr_warmup_start_factor", type=float, default=0.01,
+                   help="LR multiplier at step 1 of warmup; ramps linearly to 1.0.")
     p.add_argument("--weight-decay", type=float, default=1e-6)
     p.add_argument("--train-ratio", type=float, default=0.9)
     p.add_argument("--train-ratio-downsample", dest="train_ratio_downsample", type=float, default=1.0)
@@ -349,8 +368,22 @@ def parse_args():
     p.add_argument("--topo-persistence-order", dest="topo_persistence_order", type=float, default=1.0)
     p.add_argument("--topo-fibered-num-directions", dest="topo_fibered_num_directions",
                    type=int, default=16)
+    p.add_argument("--topo-fibered-line-sampling", dest="topo_fibered_line_sampling",
+                   type=str, default="fan", choices=["fan", "random"],
+                   help=("Slice lines the fibered mutual term is evaluated on. 'fan' is the "
+                         "fixed evenly-spaced fan used by the evaluation diagnostics; 'random' "
+                         "draws topo_fibered_num_directions fibers uniformly at random, "
+                         "re-drawn every call."))
+    p.add_argument("--topo-fibered-line-seed", dest="topo_fibered_line_seed",
+                   type=int, default=None,
+                   help="Seed for --topo-fibered-line-sampling random. Defaults to --seed.")
     p.add_argument("--topo-use-denorm", dest="topo_use_denorm",
                    action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--topo-filtration-complex", dest="topo_filtration_complex", type=str,
+                   default="alpha", choices=["alpha", "cubical"],
+                   help=("Complex both topological terms are built on. 'alpha' works for any "
+                         "point cloud; 'cubical' requires gridded coords (e.g. the 128x128 "
+                         "active-emulsion data) and is the canonical, faster choice there."))
 
     p.add_argument("--gradient-balance-mode", dest="gradient_balance_mode", type=str,
                    default="weighted_sum", choices=["weighted_sum", "config"])
@@ -525,6 +558,8 @@ def run_epoch(
     query_sample_far_ratio: float = 0.25,
     query_sample_sigma_ratio: float = 0.05,
     epoch: int = 0,
+    args=None,
+    global_step: int = 0,
 ) -> float:
     training = optimizer is not None
     model.train(training)
@@ -534,8 +569,17 @@ def run_epoch(
 
     mode_str = "Train" if training else "Eval"
     pbar = tqdm(loader, desc=f"Epoch {epoch:04d} [{mode_str}]", leave=False)
+    # Warmup only applies to training steps; validation passes no optimizer.
+    scheduled_lrs = capture_scheduled_lrs(optimizer) if training else []
+    warmup_factor = 1.0
+    step_in_epoch = 0
 
     for batch in pbar:
+        if training and args is not None:
+            step_in_epoch += 1
+            warmup_factor = apply_warmup_lr(
+                optimizer, scheduled_lrs, args, global_step + step_in_epoch
+            )
         coords_full = batch["coords"].to(device)
         fields_full = batch["fields"].to(device)
 
@@ -585,6 +629,9 @@ def run_epoch(
         count += 1
         pbar.set_postfix_str(f"loss={current_loss:.6e}")
 
+    restore_scheduled_lrs(optimizer, scheduled_lrs)
+    if training and warmup_factor < 1.0:
+        print(f"[*] LR warmup active: factor={warmup_factor:.4f} at global_step={global_step + step_in_epoch}")
     return total / max(count, 1)
 
 
@@ -607,6 +654,11 @@ def build_direct_coherence_config(args) -> DirectCoherenceConfig:
 
 
 def build_topological_loss_config(args) -> TopologicalLossConfig:
+    # A null line seed inherits the run seed, so a random-fiber run is still fully
+    # reproducible from the config; the resolved value is what gets recorded.
+    line_seed = getattr(args, "topo_fibered_line_seed", None)
+    if line_seed is None:
+        line_seed = getattr(args, "seed", None)
     return TopologicalLossConfig(
         enabled=bool(getattr(args, "topo_enabled", False)),
         self_weight_deg0=float(args.topo_self_weight_deg0),
@@ -617,7 +669,10 @@ def build_topological_loss_config(args) -> TopologicalLossConfig:
         include_superlevel=bool(args.topo_include_superlevel),
         persistence_order=float(args.topo_persistence_order),
         fibered_num_directions=int(args.topo_fibered_num_directions),
+        fibered_line_sampling=str(getattr(args, "topo_fibered_line_sampling", "fan")),
+        fibered_line_seed=None if line_seed is None else int(line_seed),
         use_denorm=bool(args.topo_use_denorm),
+        filtration_complex=str(getattr(args, "topo_filtration_complex", "alpha")),
     )
 
 
@@ -628,6 +683,54 @@ def current_coherence_loss_weight(args, epoch: int) -> float:
         return base
     progress = (epoch - int(args.coherence_start_epoch) + 1) / float(warmup)
     return base * min(max(progress, 0.0), 1.0)
+
+
+def lr_warmup_factor(args, global_step: int) -> float:
+    """Linear LR multiplier for the first ``lr_warmup_steps`` optimizer steps.
+
+    ``global_step`` is the 1-based index of the step about to be taken, so the
+    factor is ``lr_warmup_start_factor`` on the first step and reaches 1.0 on
+    step ``lr_warmup_steps``, staying there afterwards.
+    """
+    warmup = int(getattr(args, "lr_warmup_steps", 0) or 0)
+    if warmup <= 0:
+        return 1.0
+    start = float(getattr(args, "lr_warmup_start_factor", 0.01))
+    progress = min(max(float(global_step) / float(warmup), 0.0), 1.0)
+    return start + (1.0 - start) * progress
+
+
+def capture_scheduled_lrs(optimizer: Optional[torch.optim.Optimizer]) -> list[float]:
+    """Snapshot the epoch scheduler's LRs before per-step warmup scaling."""
+    if optimizer is None:
+        return []
+    return [float(group["lr"]) for group in optimizer.param_groups]
+
+
+def apply_warmup_lr(optimizer, base_lrs: list[float], args, global_step: int) -> float:
+    """Set per-step warmup LRs derived from the epoch's scheduled LRs.
+
+    Scaling is always computed from ``base_lrs`` rather than the live value so the
+    factors never compound across steps.
+    """
+    factor = lr_warmup_factor(args, global_step)
+    if optimizer is None or not base_lrs or factor == 1.0:
+        return factor
+    for group, base in zip(optimizer.param_groups, base_lrs):
+        group["lr"] = base * factor
+    return factor
+
+
+def restore_scheduled_lrs(optimizer, base_lrs: list[float]) -> None:
+    """Undo warmup scaling so the epoch scheduler steps from its own value.
+
+    ``CosineAnnealingLR`` derives its next LR recursively from ``group['lr']``, so
+    leaving a warmup-scaled value in place would distort the whole schedule.
+    """
+    if optimizer is None or not base_lrs:
+        return
+    for group, base in zip(optimizer.param_groups, base_lrs):
+        group["lr"] = base
 
 
 def build_epoch_train_loader(train_set, args, epoch: int) -> DataLoader:
@@ -751,8 +854,11 @@ def run_epoch_direct_coherence(
     conflict_count = 0
     mode_str = "DirectCoherence"
     pbar = tqdm(loader, desc=f"Epoch {epoch:04d} [{mode_str}]", leave=False)
+    scheduled_lrs = capture_scheduled_lrs(optimizer)
+    warmup_factor = 1.0
 
     for batch in pbar:
+        warmup_factor = apply_warmup_lr(optimizer, scheduled_lrs, args, global_step + 1)
         coords_full = batch["coords"].to(device)
         fields_full = batch["fields"].to(device)
         obs_coords, obs_values, obs_mask, obs_indices, obs_field_ids = build_sparse_condition(
@@ -918,6 +1024,9 @@ def run_epoch_direct_coherence(
             f"data={row['data_loss']:.3e} coh={row['coherence_loss']:.3e} applied={int(row['coherence_applied'])}"
         )
 
+    restore_scheduled_lrs(optimizer, scheduled_lrs)
+    if warmup_factor < 1.0:
+        print(f"[*] LR warmup active: factor={warmup_factor:.4f} at global_step={global_step}")
     count = max(len(rows), 1)
     metrics = {
         "total_loss": _mean_metric(rows, "total_loss"),
@@ -974,13 +1083,32 @@ def run_epoch_topological_coherence(
     """
     model.train(True)
     loss_module = TopologicalLoss(topo_cfg)
+    # The cubical backend needs the complete tensor-product grid; coherence
+    # downsampling would hand it a scattered subset and fail per batch. Check once
+    # here, where the model (and hence whether downsampling is bypassed) is known,
+    # so a misconfigured run stops at startup rather than mid-epoch.
+    if (
+        str(getattr(topo_cfg, "filtration_complex", "alpha")).lower() == "cubical"
+        and not getattr(model, "requires_full_grid", False)
+        and bool(args.coherence_downsample)
+    ):
+        raise ValueError(
+            "topo_filtration_complex='cubical' requires the full grid, but "
+            f"coherence_downsample=True would evaluate the topological loss on "
+            f"{int(args.coherence_n_points)} scattered points. Set "
+            "coherence_downsample: false (the grid must stay complete), or use "
+            "topo_filtration_complex: alpha."
+        )
     rows = []
     applied = 0
     conflict_count = 0
     mode_str = "TopoCoherence"
     pbar = tqdm(loader, desc=f"Epoch {epoch:04d} [{mode_str}]", leave=False)
+    scheduled_lrs = capture_scheduled_lrs(optimizer)
+    warmup_factor = 1.0
 
     for batch in pbar:
+        warmup_factor = apply_warmup_lr(optimizer, scheduled_lrs, args, global_step + 1)
         coords_full = batch["coords"].to(device)
         fields_full = batch["fields"].to(device)
         obs_coords, obs_values, obs_mask, obs_indices, obs_field_ids = build_sparse_condition(
@@ -1149,6 +1277,9 @@ def run_epoch_topological_coherence(
             f"data={row['data_loss']:.3e} coh={row['coherence_loss']:.3e} applied={int(row['coherence_applied'])}"
         )
 
+    restore_scheduled_lrs(optimizer, scheduled_lrs)
+    if warmup_factor < 1.0:
+        print(f"[*] LR warmup active: factor={warmup_factor:.4f} at global_step={global_step}")
     count = max(len(rows), 1)
     metrics = {
         "total_loss": _mean_metric(rows, "total_loss"),
@@ -1680,8 +1811,12 @@ def resolve_pretrained_checkpoint(demo_dir: str, args, reload_ckpt=None) -> tupl
 
 SOURCE_BASE_CONFIG_KEYS = (
     # Dataset/split identity. Keep these aligned with the pretrained model's
-    # normalization statistics and split semantics.
+    # normalization statistics and split semantics. FIELD_NAMES is part of that
+    # identity: it fixes the channel count/order the checkpoint was trained with,
+    # so post-training a 3-field model must not rebuild a 4-field dataset.
     "data",
+    "FIELD_NAMES",
+    "field_names",
     "train_ratio",
     "time_stride",
 
@@ -2056,6 +2191,42 @@ def main():
                 f"({args.Num_x}, {args.Num_y}) -> ({derived_nx}, {derived_ny})"
             )
         args.Num_x, args.Num_y = derived_nx, derived_ny
+
+    # The trained channel set comes from FIELD_NAMES (a subset is allowed for the
+    # active-emulsion dataset, e.g. ["phi", "vx", "vy"] without the dependent w).
+    # cond_fields index into that set positionally, so resolve and validate them
+    # against the dataset before any training work happens.
+    trained_field_names = list(train_set.field_names)
+    for label, fields in (
+        ("cond_fields", args.cond_fields),
+        ("vis_cond_fields", args.vis_cond_fields),
+    ):
+        bad = [int(f) for f in fields if not 0 <= int(f) < len(trained_field_names)]
+        if bad:
+            raise ValueError(
+                f"{label}={list(fields)} contains indices {bad} that are out of range "
+                f"for the trained field set {trained_field_names} "
+                f"({len(trained_field_names)} fields). Update {label} in the config to "
+                f"index the current FIELD_NAMES."
+            )
+    # Derived fields are rebuilt from the trained channels after sampling, so they
+    # only need to be buildable -- validate that here rather than at the first
+    # reconstruction, which may be hundreds of epochs in.
+    args.derived_fields = list(validate_derived_fields(args.derived_fields or (),
+                                                       trained_field_names))
+    print(f"[*] Trained fields  : {trained_field_names}")
+    print(f"[*] cond_fields     : {list(args.cond_fields)} "
+          f"-> {[trained_field_names[int(f)] for f in args.cond_fields]}")
+    print(f"[*] vis_cond_fields : {list(args.vis_cond_fields)} "
+          f"-> {[trained_field_names[int(f)] for f in args.vis_cond_fields]}")
+    if args.derived_fields:
+        described = ", ".join(
+            f"{name} <- {'/'.join(DERIVED_FIELD_SOURCES[name])}" for name in args.derived_fields
+        )
+        print(f"[*] Derived fields  : {described} (method={args.derived_field_method}, "
+              f"reconstruction-time diagnostics only)")
+    print()
+
     train_loader = DataLoader(
         train_set,
         batch_size=args.batch_size,
@@ -2352,6 +2523,8 @@ def main():
                 query_sample_far_ratio=args.query_sample_far_ratio,
                 query_sample_sigma_ratio=args.query_sample_sigma_ratio,
                 epoch=epoch,
+                args=args,
+                global_step=global_step,
             )
             global_step += len(train_loader)
         scheduler.step()
@@ -2469,6 +2642,8 @@ def main():
                     snapshot_index=0,
                     file_tag=f"{args.ode_solver}_nfe{nfe}",
                     save_metrics_json = True,
+                    derived_fields=args.derived_fields,
+                    derived_field_method=args.derived_field_method,
                 )
 
                 metric_str = ", ".join([f"{k}:{v:.4e}" for k, v in recon_metrics.items()])

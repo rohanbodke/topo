@@ -25,7 +25,7 @@ the two are kept separate so they can be verified to agree.
 
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -47,6 +47,7 @@ def _fibered_distance_matrices(
     num_directions: int,
     degrees: Sequence[int],
     superlevel: bool,
+    rng: Optional[np.random.Generator] = None,
 ) -> Dict[int, torch.Tensor]:
     """Fibered matching-distance matrices for several homological degrees in one pass.
 
@@ -58,6 +59,14 @@ def _fibered_distance_matrices(
     differs. Requesting ``degrees=(0, 1)`` therefore yields the H0 and H1 matching
     distances for the price of one reduction, halving the work relative to two
     separate single-degree calls.
+
+    ``rng`` chooses the slice lines (see :func:`coherence_common._fibered_line_fan`):
+    ``None`` gives the fixed evenly-spaced fan, while a
+    :class:`numpy.random.Generator` draws ``num_directions`` fibers uniformly at
+    random, independently for each field pair and re-drawn on every call. Both
+    estimate the same sliced matching distance; the random draw trades a fixed
+    quadrature for an unbiased stochastic one, which is why it is a training-time
+    option and the fan stays the default for evaluation.
 
     Returns a dict ``{degree: [C, C] tensor}``; each matrix is symmetric,
     differentiable, and has a zero diagonal.
@@ -78,11 +87,9 @@ def _fibered_distance_matrices(
     eps = torch.finfo(x_gen.dtype).eps
 
     def _norm(field_g: torch.Tensor, field_r: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        # Shared min-max range pooled over gen and ref, treated as a detached
-        # affine reparametrization so both modules share one coordinate frame.
-        pooled = torch.cat([field_g.detach(), field_r.detach()])
-        lo = pooled.min()
-        span = (pooled.max() - lo).clamp_min(eps)
+        ref = field_r.detach()
+        lo = ref.min()
+        span = (ref.max() - lo).clamp_min(eps)
         return (field_g - lo) / span, (field_r - lo) / span
 
     # pair_vals[degree][(i, j)] -> scalar matching distance for that field pair.
@@ -95,6 +102,7 @@ def _fibered_distance_matrices(
                 torch.cat([vi_g.detach(), vi_r.detach()]).cpu().numpy(),
                 torch.cat([vj_g.detach(), vj_r.detach()]).cpu().numpy(),
                 int(num_directions),
+                rng=rng,
             )
             line_dists: Dict[int, List[torch.Tensor]] = {d: [] for d in degrees}
             for line in range(directions.shape[0]):
@@ -148,8 +156,10 @@ def differentiable_fibered_distance(
     order-1 barcode Wasserstein distance (L1 ground metric, diagonal cost = bar
     length) between the generated and reference fibered barcodes is computed and the
     distances are averaged over the lines -- the 1-sliced-Wasserstein matching
-    distance. Each field is min-max normalized to [0, 1] with a shared gen/ref
-    range so the two axes are balanced.
+    distance. Each field is min-max normalized so the two axes are balanced, using
+    a range taken from the *reference* and applied unchanged to both modules; the
+    reference lands in [0, 1] and the generated field is left unclipped, so an
+    amplitude mismatch shows up rather than being normalized away.
 
     It uses the line reduction ``g(u) = max_k (field_k(u) - p_k) / v_k`` and the
     same generator/matching construction as the single-parameter persistence

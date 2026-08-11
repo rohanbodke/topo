@@ -47,7 +47,9 @@ from tqdm import tqdm
 from coherence_dist import RAMCoherenceConfig, compute_ram_coherence_cost
 from helpers import (
     TurbulentCombustionH5Dataset,
+    build_pointcloud_dataset,
     build_sparse_condition,
+    validate_derived_fields,
     validate_regular_grid_compatibility,
     visualize_reconstruction,
 )
@@ -2285,6 +2287,8 @@ def maybe_save_preview(
             obs_consistency_sigma=float(cfg.get("obs_consistency_sigma", 0.05)),
             obs_consistency_schedule_power=float(cfg.get("obs_consistency_schedule_power", 2.0)),
             obs_consistency_final_clamp=bool(cfg.get("obs_consistency_final_clamp", True)),
+            derived_fields=cfg.get("derived_fields") or (),
+            derived_field_method=str(cfg.get("derived_field_method", "spectral")),
         )
     except Exception as exc:
         print(f"[Warning: !] RAM preview skipped at epoch {epoch}: {exc}")
@@ -2357,7 +2361,10 @@ def main():
         cfg.get("field_names", source_cfg.get("FIELD_NAMES", source_cfg.get("field_names", None))),
     )
 
-    train_set = TurbulentCombustionH5Dataset(
+    # Dispatch on path type (.h5 -> combustion loader, directory of run_*.npz ->
+    # active-emulsion loader), matching train_pointcloud_ffm.py so RAM
+    # post-training runs on the same datasets the pretraining stage supports.
+    train_set = build_pointcloud_dataset(
         str(data_path),
         split="train",
         train_ratio=float(cfg.get("train_ratio", 0.9)),
@@ -2366,7 +2373,7 @@ def main():
         field_names=configured_field_names,
         stats_path=str(run_dir / "dataset_stats.pt"),
     )
-    val_set = TurbulentCombustionH5Dataset(
+    val_set = build_pointcloud_dataset(
         str(data_path),
         split="val",
         train_ratio=float(cfg.get("train_ratio", 0.9)),
@@ -2375,7 +2382,41 @@ def main():
         field_names=configured_field_names,
         stats_path=str(run_dir / "dataset_stats.pt"),
     )
-    torch.save({"mean": train_set.mean, "std": train_set.std}, run_dir / "dataset_stats.pt")
+    torch.save(
+        {
+            "mean": train_set.mean,
+            "std": train_set.std,
+            "field_names": list(train_set.field_names),
+        },
+        run_dir / "dataset_stats.pt",
+    )
+
+    # cond_fields index positionally into the trained field set, so a config that
+    # still carries indices for a larger field set must fail here, not mid-epoch.
+    trained_field_names = list(train_set.field_names)
+    bad_cond_fields = [
+        int(f) for f in cfg["cond_fields"] if not 0 <= int(f) < len(trained_field_names)
+    ]
+    if bad_cond_fields:
+        raise ValueError(
+            f"cond_fields={list(cfg['cond_fields'])} contains indices {bad_cond_fields} "
+            f"that are out of range for the trained field set {trained_field_names} "
+            f"({len(trained_field_names)} fields)."
+        )
+    print(f"[*] Trained fields : {trained_field_names}")
+    print(
+        f"[*] cond_fields    : {list(cfg['cond_fields'])} "
+        f"-> {[trained_field_names[int(f)] for f in cfg['cond_fields']]}"
+    )
+    # Reconstruction-time diagnostics (e.g. vorticity rebuilt from vx, vy).
+    cfg["derived_fields"] = list(
+        validate_derived_fields(cfg.get("derived_fields") or (), trained_field_names)
+    )
+    if cfg["derived_fields"]:
+        print(
+            f"[*] Derived fields : {cfg['derived_fields']} "
+            f"(method={cfg.get('derived_field_method', 'spectral')}, preview only)"
+        )
 
     if source_cfg.get("backbone") == "fno":
         validate_regular_grid_compatibility(train_set, source_cfg.get("Num_x", None), source_cfg.get("Num_y", None))
@@ -2391,7 +2432,7 @@ def main():
     )
     rollout_set = None
     if bool(cfg.get("rollout_eval_enabled", True)):
-        rollout_set = TurbulentCombustionH5Dataset(
+        rollout_set = build_pointcloud_dataset(
             str(data_path),
             split=str(cfg.get("rollout_eval_split", "test")),
             train_ratio=float(cfg.get("train_ratio", 0.9)),

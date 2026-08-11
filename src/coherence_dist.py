@@ -7,17 +7,23 @@ the single dispatch hub -- ``compute_coherence(mode, ...)`` -- over the coherenc
 modes. The five topological distance modes each live in their own module:
 
     - ``gradient_dist``            -> :mod:`gradient_dist`
-    - ``persistence_dist``         -> :mod:`persistence_dist`   (differentiable)
+    - ``persistence_dist``         -> :mod:`persistence_dist`   (differentiable, Alpha complex)
+    - ``persistence_dist_cubical`` -> :mod:`persistence_dist_cubical` (differentiable, cubical complex)
     - ``hilbert_dist``             -> :mod:`hilbert_dist`       (multipers)
     - ``rank_dist``                -> :mod:`rank_dist`          (multipers)
-    - ``fibered_dist``             -> :mod:`fibered_dist`       (differentiable)
+    - ``fibered_dist``             -> :mod:`fibered_dist`       (differentiable, Alpha complex)
+    - ``fibered_dist_cubical``     -> :mod:`fibered_dist_cubical` (differentiable, cubical complex)
     - ``fibered_dist_multipers``   -> :mod:`fibered_dist_multipers` (multipers reference + barcode viz)
 
 The single-parameter persistence and fibered distances are differentiable by
-default (``persistence_dist`` / ``fibered_dist``). The fibered ``multipers``
-reference lives under the separate ``fibered_dist_multipers`` mode so the two
-fibered implementations can be verified to agree while retaining the multipers-only
-barcode visualizations.
+default (``persistence_dist`` / ``fibered_dist``). The ``*_dist_cubical`` modes
+compute those same two distances -- the per-field ("self") persistence distance
+and the per-pair ("mutual") fibered matching distance -- on the cubical complex
+of a regular grid instead of the Alpha complex of the point cloud; they are the
+appropriate (and cheaper) choice for grid-native datasets such as the 128x128
+active-emulsion data. The fibered ``multipers`` reference lives under the separate
+``fibered_dist_multipers`` mode so the fibered implementations can be verified to
+agree while retaining the multipers-only barcode visualizations.
 
 Quick usage:
     result = compute_coherence("global_dist", x_gen, x_ref, cfg=GlobalDistConfig())
@@ -53,6 +59,11 @@ from persistence_dist import (
     compute_persistence_distance,
     differentiable_persistence_distance,
 )
+from persistence_dist_cubical import (
+    compute_persistence_cubical_coherence,
+    compute_persistence_cubical_distance,
+    differentiable_persistence_cubical_distance,
+)
 from hilbert_dist import (
     compute_hilbert_coherence,
     compute_hilbert_function_distance,
@@ -64,6 +75,14 @@ from rank_dist import (
     compute_rank_invariant_distance,
 )
 from fibered_dist import compute_fibered_coherence, differentiable_fibered_distance
+from fibered_dist_cubical import (
+    compute_fibered_cubical_coherence,
+    differentiable_fibered_cubical_distance,
+)
+from fibered_satloss import (
+    compute_fibered_satloss_coherence,
+    differentiable_fibered_satloss_distance,
+)
 from fibered_dist_multipers import (
     compute_fibered_barcode_distance,
     compute_fibered_barcode_pair,
@@ -746,9 +765,21 @@ COHERENCE_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     "global_dist": compute_global_distribution_coherence,
     "gradient_dist": compute_gradient_coherence,
     "persistence_dist": compute_persistence_coherence,
+    # Same per-field persistence distance as persistence_dist, but on the cubical
+    # complex of the regular grid rather than the Alpha complex of the point cloud.
+    # Requires gridded coords (e.g. the 128x128 active-emulsion dataset).
+    "persistence_dist_cubical": compute_persistence_cubical_coherence,
     "hilbert_dist": compute_hilbert_coherence,
     "rank_dist": compute_rank_coherence,
     "fibered_dist": compute_fibered_coherence,
+    # Same fibered construction as fibered_dist, but on the cubical complex of the
+    # regular grid rather than the Alpha complex of the point cloud. Requires
+    # gridded coords (e.g. the 128x128 active-emulsion dataset).
+    "fibered_dist_cubical": compute_fibered_cubical_coherence,
+    # Spatially-aware variant of fibered_dist: same fibered construction, but each
+    # per-line barcode matching is weighted by the domain separation of the bars'
+    # creators. lambda_spatial=0.0 reproduces fibered_dist exactly.
+    "fibered_satloss": compute_fibered_satloss_coherence,
     "fibered_dist_multipers": compute_fibered_multipers_coherence,
 }
 

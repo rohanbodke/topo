@@ -18,6 +18,7 @@ import warnings
 from dataclasses import asdict, dataclass
 from typing import Optional, Sequence
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -27,7 +28,9 @@ from coherence_dist import (
     per_channel_w2,
 )
 from fibered_dist import _fibered_distance_matrices
+from fibered_dist_cubical import _fibered_distance_matrices as _fibered_distance_matrices_cubical
 from persistence_dist import differentiable_persistence_distances
+from persistence_dist_cubical import differentiable_persistence_cubical_distances
 from obs_consistency import (
     apply_endpoint_observation_consistency,
     build_pointwise_observation_maps,
@@ -221,6 +224,35 @@ class TopologicalLossConfig:
     filtrations for every term, matching the evaluation diagnostics.
     ``use_denorm`` evaluates topology in physical units using supplied ``mean`` and
     ``std``; otherwise normalized model space is used.
+
+    ``filtration_complex`` selects the complex both terms are built on:
+
+    - ``"alpha"`` (default): the Alpha complex of the point cloud
+      (``persistence_dist`` / ``fibered_dist``), which works for any geometry.
+    - ``"cubical"``: the cubical complex of the regular grid
+      (``persistence_dist_cubical`` / ``fibered_dist_cubical``). Requires gridded
+      ``coords``; it is the canonical choice there -- on a regular grid the
+      Delaunay triangulation behind the Alpha complex splits every square along an
+      arbitrarily tie-broken diagonal -- and is roughly 3x faster for the mutual
+      term and ~9x for the self term at 128x128.
+
+    The setting deliberately covers both terms at once: a run that measured its
+    ``self`` topology on one complex and its ``mutual`` topology on another would
+    not be interpretable.
+
+    ``fibered_line_sampling`` selects which slice lines the mutual term is fibered
+    along, with ``fibered_num_directions`` setting how many either way:
+
+    - ``"fan"`` (default): the fixed, evenly-spaced fan. Every step matches
+      barcodes along the *same* lines, so the mutual term is a deterministic
+      function of the fields -- directly comparable to the evaluation diagnostics,
+      which always use the fan.
+    - ``"random"``: ``fibered_num_directions`` fibers drawn uniformly at random
+      from the monotone family, independently per field pair and re-drawn on every
+      call. This is an unbiased stochastic estimate of the same sliced matching
+      distance: over training the model sees the whole family of slice directions
+      instead of a fixed grid of it, at the cost of a noisier per-step gradient.
+      ``fibered_line_seed`` seeds the draw so a run stays reproducible.
     """
 
     enabled: bool = False
@@ -237,11 +269,30 @@ class TopologicalLossConfig:
     persistence_order: float = 1.0
 
     fibered_num_directions: int = 16
+    fibered_line_sampling: str = "fan"
+    fibered_line_seed: Optional[int] = None
 
     use_denorm: bool = False
 
+    filtration_complex: str = "alpha"
+
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+# Backends for the two topological terms, keyed by TopologicalLossConfig.filtration_complex.
+# The two entries are signature-compatible, so selecting one is a pure swap: the
+# ``*_cubical`` distances build the same filtration on the cubical complex of a
+# regular grid instead of the Alpha complex of the point cloud.
+_TOPOLOGICAL_BACKENDS = {
+    "alpha": (differentiable_persistence_distances, _fibered_distance_matrices),
+    "cubical": (differentiable_persistence_cubical_distances, _fibered_distance_matrices_cubical),
+}
+
+# How the mutual term picks its slice lines, keyed by
+# TopologicalLossConfig.fibered_line_sampling: the fixed evenly-spaced fan, or
+# fibered_num_directions fibers drawn uniformly at random on every call.
+_FIBERED_LINE_SAMPLINGS = ("fan", "random")
 
 
 def _offdiag_mean_scalar(mat: torch.Tensor) -> torch.Tensor:
@@ -273,11 +324,42 @@ class TopologicalLoss(nn.Module):
     ``coords`` of the evaluated points. A flow-matching model can be trained on the
     returned ``total_loss`` (e.g. via :func:`apply_two_objective_update`) exactly as
     with the global distributional coherence loss.
+
+    ``cfg.filtration_complex`` selects which complex both terms are built on
+    (Alpha complex of the point cloud, or cubical complex of a regular grid); the
+    backends are resolved once at construction so the training loop pays no
+    dispatch cost per step.
+
+    ``cfg.fibered_line_sampling`` selects the slice lines of the mutual term:
+    the fixed evenly-spaced fan, or ``cfg.fibered_num_directions`` fibers drawn
+    at random on every call from the generator seeded here.
     """
 
     def __init__(self, cfg: TopologicalLossConfig) -> None:
         super().__init__()
+        complex_kind = str(getattr(cfg, "filtration_complex", "alpha")).lower()
+        if complex_kind not in _TOPOLOGICAL_BACKENDS:
+            raise ValueError(
+                f"Unknown filtration_complex '{cfg.filtration_complex}'. "
+                f"Available: {sorted(_TOPOLOGICAL_BACKENDS)}."
+            )
+        line_sampling = str(getattr(cfg, "fibered_line_sampling", "fan")).lower()
+        if line_sampling not in _FIBERED_LINE_SAMPLINGS:
+            raise ValueError(
+                f"Unknown fibered_line_sampling '{cfg.fibered_line_sampling}'. "
+                f"Available: {sorted(_FIBERED_LINE_SAMPLINGS)}."
+            )
         self.cfg = cfg
+        self._persistence_distances, self._fibered_matrices = _TOPOLOGICAL_BACKENDS[complex_kind]
+        # One generator for the whole run: the fibers are re-drawn from it on every
+        # call, so the sequence of line sets is reproducible from the seed alone.
+        # None keeps the fixed fan (see coherence_common._fibered_line_fan).
+        seed = getattr(cfg, "fibered_line_seed", None)
+        self._line_rng = (
+            np.random.default_rng(None if seed is None else int(seed))
+            if line_sampling == "random"
+            else None
+        )
 
     def _maybe_denormalize(
         self,
@@ -322,11 +404,11 @@ class TopologicalLoss(nn.Module):
         """
         cfg = self.cfg
         dims = tuple(int(d) for d in dims)
-        per_ch = differentiable_persistence_distances(
+        per_ch = self._persistence_distances(
             x_gen_b, x_ref_b, coords_b, dims, order=float(cfg.persistence_order)
         )
         if cfg.include_superlevel:
-            per_ch_sup = differentiable_persistence_distances(
+            per_ch_sup = self._persistence_distances(
                 -x_gen_b, -x_ref_b, coords_b, dims, order=float(cfg.persistence_order)
             )
             per_ch = {d: 0.5 * (per_ch[d] + per_ch_sup[d]) for d in dims}
@@ -339,17 +421,22 @@ class TopologicalLoss(nn.Module):
 
         Both degrees share a single lower-star reduction per slice line (see
         :func:`_fibered_distance_matrices`), so requesting ``(0, 1)`` is roughly the
-        cost of one degree rather than two.
+        cost of one degree rather than two. With random line sampling the sublevel
+        and superlevel passes draw their own fibers, exactly as separate batch items
+        do -- both are unbiased for their own term, and the average over the batch
+        and over training is what the objective actually sees.
         """
         cfg = self.cfg
         degrees = tuple(int(d) for d in degrees)
-        sub = _fibered_distance_matrices(
-            x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees, superlevel=False
+        sub = self._fibered_matrices(
+            x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees,
+            superlevel=False, rng=self._line_rng,
         )
         values = {d: _offdiag_mean_scalar(sub[d]) for d in degrees}
         if cfg.include_superlevel:
-            sup = _fibered_distance_matrices(
-                x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees, superlevel=True
+            sup = self._fibered_matrices(
+                x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees,
+                superlevel=True, rng=self._line_rng,
             )
             values = {d: 0.5 * (values[d] + _offdiag_mean_scalar(sup[d])) for d in degrees}
         return values
@@ -779,7 +866,10 @@ def apply_two_objective_update(
     cosine = torch.dot(g_data.detach().reshape(-1), g_coherence.detach().reshape(-1)) / denom
     weighted_sum_grad = g_data + g_coherence
 
-    optimizer.zero_grad(set_to_none=True)
+    # Clear grads in place (NOT set_to_none): apply_gradient_vector (none_grad_mode
+    # "skip") only writes into params whose .grad is already non-None, so nulling
+    # grads here makes it a silent no-op and optimizer.step() never moves the model.
+    optimizer.zero_grad(set_to_none=False)
     fallback = False
     update_mode = "config"
     if not data_ok:

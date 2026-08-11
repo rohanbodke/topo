@@ -373,17 +373,33 @@ class ActiveEmulsionNPZDataset(Dataset):
                     f"{run_files[0].name}; found keys {list(probe.files)}."
                 )
             requested = normalize_field_names(field_names)
-            if requested is not None and all(n in probe.files for n in requested):
-                # Honor an explicit, fully-valid field selection.
-                available = list(requested)
-            elif requested is not None:
-                # The config still carries field names from another dataset (e.g.
-                # the combustion fields). Ignore them and use this dataset's own
-                # grid fields so switching only ``data:`` works.
-                print(
-                    f"[*] ActiveEmulsionNPZDataset: configured field_names {tuple(requested)} "
-                    f"are not all present in npz files; using {tuple(available)} instead."
-                )
+            if requested is not None:
+                if len(set(requested)) != len(requested):
+                    raise ValueError(f"field_names contains duplicates: {tuple(requested)}.")
+                missing = [n for n in requested if n not in probe.files]
+                if not missing:
+                    # Honor an explicit, fully-valid field selection. A strict subset
+                    # (e.g. ["phi", "vx", "vy"], dropping the vorticity channel that
+                    # is determined by vx/vy) trains on exactly those channels, in
+                    # the order given.
+                    available = list(requested)
+                elif len(missing) == len(requested):
+                    # The config still carries field names from another dataset (e.g.
+                    # the combustion fields). Ignore them and use this dataset's own
+                    # grid fields so switching only ``data:`` works.
+                    print(
+                        f"[*] ActiveEmulsionNPZDataset: configured field_names {tuple(requested)} "
+                        f"are not all present in npz files; using {tuple(available)} instead."
+                    )
+                else:
+                    # A partial match is a typo / stale name, not a dataset switch.
+                    # Silently falling back would train on a different channel set
+                    # than the config asks for, so fail loudly instead.
+                    raise ValueError(
+                        f"Configured field_names {tuple(requested)} only partially match "
+                        f"{run_files[0].name}: {tuple(missing)} not found. Grid fields "
+                        f"present in this dataset: {tuple(available)}."
+                    )
             self.field_names = tuple(available)
 
             first = probe[self.field_names[0]]
@@ -392,6 +408,12 @@ class ActiveEmulsionNPZDataset(Dataset):
                     f"Expected field '{self.field_names[0]}' to be [n_snap, N, N], "
                     f"got shape {first.shape}."
                 )
+            for name in self.field_names[1:]:
+                if probe[name].shape != first.shape:
+                    raise ValueError(
+                        f"Field '{name}' has shape {probe[name].shape}, expected "
+                        f"{first.shape} to match '{self.field_names[0]}'."
+                    )
             self.n_snap = int(first.shape[0])
             self.Num_y  = int(first.shape[1])
             self.Num_x  = int(first.shape[2])
@@ -452,7 +474,25 @@ class ActiveEmulsionNPZDataset(Dataset):
         stats_path = Path(self.stats_path)
         if stats_path.exists():
             obj = torch.load(stats_path, map_location="cpu", weights_only=True)
-            return obj["mean"].float(), obj["std"].float()
+            mean, std = obj["mean"].float(), obj["std"].float()
+            # mean/std are per-channel, so a cache written for a different field
+            # set (e.g. before the dependent w channel was dropped) must not be
+            # reused: it would either fail to broadcast or normalize a channel
+            # with another field's statistics.
+            cached_names = obj.get("field_names")
+            if cached_names is None:
+                cached_desc = f"{int(mean.numel())} channels"
+                names_match = True
+            else:
+                cached_names = tuple(str(n) for n in cached_names)
+                cached_desc = str(cached_names)
+                names_match = cached_names == self.field_names
+            if names_match and int(mean.numel()) == self.num_fields:
+                return mean, std
+            print(
+                f"[*] ActiveEmulsionNPZDataset: cached stats at {stats_path} were computed "
+                f"for {cached_desc}; recomputing for {self.field_names}."
+            )
 
         total_sum = torch.zeros(self.num_fields, dtype=torch.float64)
         total_sq  = torch.zeros(self.num_fields, dtype=torch.float64)
@@ -468,7 +508,7 @@ class ActiveEmulsionNPZDataset(Dataset):
         var = (total_sq / total_count - mean.double() ** 2).clamp_min(1e-12).float()
         std = torch.sqrt(var)
         stats_path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"mean": mean, "std": std}, stats_path)
+        torch.save({"mean": mean, "std": std, "field_names": list(self.field_names)}, stats_path)
         return mean, std
 
     def __len__(self) -> int:
@@ -620,6 +660,19 @@ def build_sparse_condition(
     if len(cond_fields) == 0:
         raise ValueError("cond_fields must contain at least one field index.")
 
+    # cond_fields are positional indices into FIELD_NAMES, so they must be
+    # updated whenever the trained field set changes (dropping the dependent w
+    # channel moves vx, vy from 2, 3 to 1, 2). Catch a stale index here rather
+    # than letting it surface as a bare IndexError on the first batch.
+    n_channels = int(fields_full.shape[-1])
+    out_of_range = [f for f in cond_fields if not 0 <= f < n_channels]
+    if out_of_range:
+        raise ValueError(
+            f"cond_fields {out_of_range} are out of range for a {n_channels}-field "
+            f"dataset (valid indices 0..{n_channels - 1}). cond_fields index into "
+            f"FIELD_NAMES and must be updated when fields are added or removed."
+        )
+
     n_obs_min = _broadcast_per_field(n_obs_min, cond_fields, "n_obs_min")
     n_obs_max = _broadcast_per_field(n_obs_max, cond_fields, "n_obs_max")
 
@@ -679,6 +732,7 @@ def _save_single_field_plot(
     epoch: int,
     save_dir: str,
     file_prefix: Optional[str] = None,
+    title_note: Optional[str] = None,
 
     dpi: int = 300,
     cmap_field: str = "coolwarm", # "viridis",
@@ -763,8 +817,11 @@ def _save_single_field_plot(
     cbar_err = fig.colorbar(im_err, ax=ax_err, shrink=0.6, pad=0.02)
     cbar_err.set_label(f"|{field_name} - û|")
 
+    title = f"{field_name}    |    Normalized L2 = {l2_error:.3e}"
+    if title_note:
+        title = f"{title}    |    {title_note}"
     fig.suptitle(
-        f"{field_name}    |    Normalized L2 = {l2_error:.3e}",
+        title,
         y=0.96,
         fontsize=14,
     )
@@ -950,6 +1007,232 @@ def save_obs_consistency_comparison(rows: list[dict], senconsis_dir: str) -> Non
     _save_figure_all_formats(fig, os.path.join(senconsis_dir, "obs_consistency_comparison_bar"))
     plt.close(fig)
 
+# ----------------------------------------------------------------------------
+# Derived (diagnostic) fields
+#
+# Some stored fields are not independent degrees of freedom. In the active
+# emulsion runs the vorticity w is fully determined by the velocity (vx, vy), so
+# training it as its own channel spends capacity on redundant information and
+# lets multi-field coherence losses double-count the flow. Such a field is
+# better dropped from FIELD_NAMES and rebuilt from the reconstructed velocity at
+# reconstruction time, which is what the ``derived_fields`` config option does.
+#
+# These are diagnostics: they are computed after sampling, never fed back into
+# the model, and deliberately kept out of the multi-field coherence/topology
+# metrics (adding a channel that is a function of two others would reintroduce
+# exactly the redundancy the trained field set removes).
+# ----------------------------------------------------------------------------
+
+# Canonical derived-field name -> source field names it is computed from.
+DERIVED_FIELD_SOURCES: Dict[str, Tuple[str, ...]] = {
+    "w": ("vx", "vy"),
+}
+
+# Accepted spellings in configs, mapped onto the canonical name.
+DERIVED_FIELD_ALIASES: Dict[str, str] = {
+    "w": "w",
+    "omega": "w",
+    "vorticity": "w",
+    "curl": "w",
+}
+
+DERIVED_FIELD_METHODS = ("spectral", "gradient")
+
+
+def normalize_derived_fields(
+    value: Optional[Union[str, Sequence[object]]]
+) -> Tuple[str, ...]:
+    """Canonicalize a ``derived_fields`` config value into known field names."""
+    names = normalize_field_names(value)
+    if names is None:
+        return ()
+    out: list[str] = []
+    for name in names:
+        key = str(name).strip().lower()
+        canonical = DERIVED_FIELD_ALIASES.get(key)
+        if canonical is None:
+            raise ValueError(
+                f"Unknown derived field {name!r}. Supported: "
+                f"{sorted(set(DERIVED_FIELD_ALIASES))}."
+            )
+        if canonical not in out:
+            out.append(canonical)
+    return tuple(out)
+
+
+def validate_derived_fields(
+    derived_fields: Sequence[str],
+    field_names: Sequence[str],
+) -> Tuple[str, ...]:
+    """
+    Check that each derived field is buildable from, and distinct from, the
+    trained field set. Returns the canonical derived names.
+    """
+    derived = normalize_derived_fields(derived_fields)
+    trained = tuple(str(n) for n in field_names)
+    for name in derived:
+        if name in trained:
+            raise ValueError(
+                f"derived_fields contains {name!r}, which is already a trained "
+                f"field in FIELD_NAMES={list(trained)}. A field is either trained "
+                f"or derived, not both."
+            )
+        missing = [src for src in DERIVED_FIELD_SOURCES[name] if src not in trained]
+        if missing:
+            raise ValueError(
+                f"Derived field {name!r} needs {list(DERIVED_FIELD_SOURCES[name])}, "
+                f"but {missing} are not in FIELD_NAMES={list(trained)}."
+            )
+    return derived
+
+
+def infer_regular_grid_layout(
+    coords_xy: np.ndarray,
+    decimals: int = 6,
+    rtol: float = 1e-4,
+) -> Dict[str, object]:
+    """
+    Recover the regular-grid layout behind a flattened set of 2D coordinates.
+
+    Returns a dict with ``index`` ([ny, nx] array holding the flat point index of
+    each cell), ``nx``/``ny`` and the physical spacings ``dx``/``dy``. Raises
+    ValueError if the points are not a complete, uniformly spaced tensor-product
+    grid, since the derivative operators below assume one.
+    """
+    coords_xy = np.asarray(coords_xy)
+    if coords_xy.ndim != 2 or coords_xy.shape[1] < 2:
+        raise ValueError(f"coords_xy must be [N, >=2], got shape {coords_xy.shape}.")
+
+    ux, ix = np.unique(np.round(coords_xy[:, 0], decimals), return_inverse=True)
+    uy, iy = np.unique(np.round(coords_xy[:, 1], decimals), return_inverse=True)
+    nx, ny = int(ux.size), int(uy.size)
+    n_points = coords_xy.shape[0]
+    if nx * ny != n_points:
+        raise ValueError(
+            f"Coordinates are not a complete regular grid: {nx} unique x values x "
+            f"{ny} unique y values = {nx * ny}, but there are {n_points} points."
+        )
+
+    index = np.full((ny, nx), -1, dtype=np.int64)
+    index[iy, ix] = np.arange(n_points, dtype=np.int64)
+    if np.any(index < 0):
+        raise ValueError("Coordinates contain duplicate or missing grid cells.")
+
+    def _uniform_spacing(values: np.ndarray, axis: str) -> float:
+        if values.size < 2:
+            raise ValueError(f"Need at least 2 distinct {axis} values to differentiate.")
+        steps = np.diff(values)
+        step = float(steps.mean())
+        if step <= 0 or np.any(np.abs(steps - step) > rtol * abs(step)):
+            raise ValueError(
+                f"Grid spacing along {axis} is not uniform "
+                f"(min {steps.min():.6g}, max {steps.max():.6g})."
+            )
+        return step
+
+    return {
+        "index": index,
+        "nx": nx,
+        "ny": ny,
+        "dx": _uniform_spacing(ux, "x"),
+        "dy": _uniform_spacing(uy, "y"),
+    }
+
+
+def _ddx(field: np.ndarray, dx: float, method: str) -> np.ndarray:
+    if method == "spectral":
+        kx = 2.0 * np.pi * np.fft.fftfreq(field.shape[1], d=dx)
+        return np.real(np.fft.ifft(1j * kx[None, :] * np.fft.fft(field, axis=1), axis=1))
+    return np.gradient(field, dx, axis=1, edge_order=2)
+
+
+def _ddy(field: np.ndarray, dy: float, method: str) -> np.ndarray:
+    if method == "spectral":
+        ky = 2.0 * np.pi * np.fft.fftfreq(field.shape[0], d=dy)
+        return np.real(np.fft.ifft(1j * ky[:, None] * np.fft.fft(field, axis=0), axis=0))
+    return np.gradient(field, dy, axis=0, edge_order=2)
+
+
+def derive_vorticity(
+    vx: np.ndarray,
+    vy: np.ndarray,
+    coords_xy: np.ndarray,
+    method: str = "spectral",
+    layout: Optional[Dict[str, object]] = None,
+) -> np.ndarray:
+    """
+    Rebuild the vorticity field from a flattened velocity field on a regular grid.
+
+    Sign convention follows the stored active-emulsion field, w = dvx/dy - dvy/dx.
+    ``method="spectral"`` matches the pseudo-spectral solver that produced the
+    dataset and reproduces the stored w to ~1e-6 relative error; it does assume
+    a periodic domain and amplifies high-wavenumber reconstruction noise.
+    ``method="gradient"`` uses second-order finite differences with one-sided
+    edges instead, which is the safer choice on a non-periodic domain.
+
+    Returns the vorticity in the same flat point order as the inputs.
+    """
+    if method not in DERIVED_FIELD_METHODS:
+        raise ValueError(
+            f"Unknown derived-field method {method!r}. Supported: {list(DERIVED_FIELD_METHODS)}."
+        )
+    layout = layout if layout is not None else infer_regular_grid_layout(coords_xy)
+    index = layout["index"]
+
+    vx_grid = np.asarray(vx, dtype=np.float64)[index]
+    vy_grid = np.asarray(vy, dtype=np.float64)[index]
+    w_grid = (
+        _ddy(vx_grid, float(layout["dy"]), method)
+        - _ddx(vy_grid, float(layout["dx"]), method)
+    )
+
+    flat = np.empty(index.size, dtype=np.float64)
+    flat[index] = w_grid
+    return flat
+
+
+def compute_derived_fields(
+    values: np.ndarray,
+    field_names: Sequence[str],
+    coords_xy: np.ndarray,
+    derived_fields: Sequence[str],
+    method: str = "spectral",
+    layout: Optional[Dict[str, object]] = None,
+) -> Dict[str, np.ndarray]:
+    """
+    Build every requested derived field from a [N, C] field array.
+
+    ``values`` must be in physical units and ordered to match ``field_names``.
+    """
+    derived = normalize_derived_fields(derived_fields)
+    if not derived:
+        return {}
+
+    lookup = {str(name): i for i, name in enumerate(field_names)}
+    layout = layout if layout is not None else infer_regular_grid_layout(coords_xy)
+
+    out: Dict[str, np.ndarray] = {}
+    for name in derived:
+        sources = DERIVED_FIELD_SOURCES[name]
+        missing = [src for src in sources if src not in lookup]
+        if missing:
+            raise ValueError(
+                f"Cannot derive {name!r}: source fields {missing} are absent from "
+                f"{list(field_names)}."
+            )
+        if name == "w":
+            out[name] = derive_vorticity(
+                values[:, lookup["vx"]],
+                values[:, lookup["vy"]],
+                coords_xy,
+                method=method,
+                layout=layout,
+            )
+        else:  # pragma: no cover - guarded by normalize_derived_fields
+            raise ValueError(f"No derivation implemented for {name!r}.")
+    return out
+
+
 @torch.no_grad()
 def reconstruct_snapshot(
     model: torch.nn.Module,
@@ -1054,6 +1337,8 @@ def visualize_reconstruction(
     obs_consistency_compare_modes: Optional[Sequence[str]] = None,
     obs_consistency_chunk_size: int = 8192,
     sparse_condition: Optional[dict] = None,
+    derived_fields: Optional[Sequence[str]] = None,
+    derived_field_method: str = "spectral",
 ):
     """
     Reconstruct full fields from arbitrary sparse sensors and save improved plots.
@@ -1061,10 +1346,15 @@ def visualize_reconstruction(
     Example:
         cond_fields=[0, 2], n_obs=[128, 256]
 
+    ``derived_fields`` names diagnostic fields to rebuild from the reconstructed
+    channels after sampling (e.g. ["w"] rebuilds vorticity from vx, vy). They get
+    their own plot and normalized-L2 metric, computed the same way on truth and
+    reconstruction, but are never fed back into the model.
+
     Returns
     -------
     metrics : dict
-        Per-field normalized L2 errors.
+        Per-field normalized L2 errors, including any derived fields.
     """
     model.eval()
 
@@ -1157,6 +1447,36 @@ def visualize_reconstruction(
         )
         metrics[name] = l2_error
 
+    # Diagnostic fields rebuilt from the reconstructed channels (e.g. vorticity
+    # from vx, vy). Truth and reconstruction go through the identical operator,
+    # so the reported error measures the model, not the derivative scheme.
+    derived_names = validate_derived_fields(derived_fields or (), field_names)
+    derived_truth: Dict[str, np.ndarray] = {}
+    derived_recon: Dict[str, np.ndarray] = {}
+    if derived_names:
+        layout = infer_regular_grid_layout(coords_xy)
+        derived_truth = compute_derived_fields(
+            truth_phys, field_names, coords_xy, derived_names,
+            method=derived_field_method, layout=layout,
+        )
+        derived_recon = compute_derived_fields(
+            recon_phys, field_names, coords_xy, derived_names,
+            method=derived_field_method, layout=layout,
+        )
+        for name in derived_names:
+            metrics[name] = _save_single_field_plot(
+                true_f=derived_truth[name],
+                pred_f=derived_recon[name],
+                coords_xy=coords_xy,
+                sensor_coords=None,   # derived fields are never observed directly
+                field_name=name,
+                epoch=epoch,
+                save_dir=save_dir,
+                file_prefix=file_tag,
+                title_note=f"derived from {', '.join(DERIVED_FIELD_SOURCES[name])}"
+                           f" ({derived_field_method})",
+            )
+
     # SenConsis = sensor consistency between generated values and sparse
     # observed values. Added scalar metrics are relative L2 at sensor entries.
     obs_metrics = observation_consistency_metrics(
@@ -1180,6 +1500,9 @@ def visualize_reconstruction(
             "n_steps": int(n_steps),
             "ode_solver": ode_solver,
             "obs_consistency_mode": obs_consistency_mode,
+            "field_names": list(field_names),
+            "derived_fields": list(derived_names),
+            "derived_field_method": derived_field_method if derived_names else None,
             "metrics": metrics,
         }
         with open(metrics_path, "w") as f:
@@ -1201,6 +1524,9 @@ def visualize_reconstruction(
         "obs_indices_valid": obs_indices_cpu,
         "obs_field_ids_valid": obs_field_ids_cpu,
         "field_names": list(field_names),
+        "derived_fields": list(derived_names),
+        "derived_truth_phys": derived_truth,
+        "derived_recon_phys": derived_recon,
         "snapshot_index": int(snapshot_index),
         "cond_fields": [int(v) for v in cond_fields],
         "n_obs": [int(v) for v in n_obs],

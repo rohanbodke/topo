@@ -312,6 +312,22 @@ def parse_args() -> argparse.Namespace:
                    help="Add lambda_pairwise * pairwise_mean into mode_score when pairwise diagnostics are enabled.")
     p.add_argument("--exclude-axis-projections-when-marginal-included", action=argparse.BooleanOptionalAction, default=True,
                    help="When canonical axes are in the top-k projection bank, exclude them from joint scoring if lambda_marg is nonzero.")
+    # fibered_satloss: spatially-aware fibered matching (see src/fibered_satloss.py).
+    p.add_argument("--satloss-lambda", dest="satloss_lambda", type=float, default=1.0,
+                   help=("Strength of the creator-separation term for --coherence-mode "
+                         "fibered_satloss. 0.0 reproduces fibered_dist exactly, so it is "
+                         "the natural ablation control."))
+    p.add_argument("--satloss-mode", dest="satloss_mode", type=str, default="multiplicative",
+                   choices=["multiplicative", "additive"],
+                   help=("How the spatial term enters the matching cost for fibered_satloss. "
+                         "'multiplicative' scales the diagram distance by (1 + lambda*s) "
+                         "(SATLoss-style); 'additive' adds lambda*s, which under the L1 "
+                         "ground metric is the geometric lifting of the diagram metric."))
+    p.add_argument("--fibered-num-directions", dest="fibered_num_directions", type=int, default=None,
+                   help=("Slice lines per field pair for fibered_dist / fibered_satloss. "
+                         "Defaults to the evaluator default (32) when unset. Keep this equal "
+                         "across runs being compared."))
+
     p.add_argument("--num-directions", type=int, default=None,
                    help="Number of joint channel directions. Defaults depend on --joint-method.")
     p.add_argument("--n-iter-theta", type=int, default=None,
@@ -334,6 +350,35 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def coherence_mode_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
+    """Extra keyword arguments for the active coherence mode's compute function.
+
+    Most topological modes take only (x_gen, x_ref, coords). The fibered modes
+    additionally accept a direction count, and ``fibered_satloss`` accepts the
+    spatial weighting parameters. Options are only forwarded when explicitly set,
+    so unset flags leave each mode on its own documented default rather than
+    silently re-parameterizing it.
+    """
+    kwargs: Dict[str, Any] = {}
+    mode = str(args.coherence_mode)
+
+    if mode in (
+        "fibered_dist", "fibered_dist_cubical", "fibered_satloss", "fibered_dist_multipers"
+    ):
+        num_dirs = getattr(args, "fibered_num_directions", None)
+        if num_dirs is not None:
+            kwargs["num_directions"] = int(num_dirs)
+
+    if mode == "fibered_satloss":
+        kwargs["lambda_spatial"] = float(getattr(args, "satloss_lambda", 1.0))
+        # Deliberately "spatial_mode", not "mode": compute_coherence takes the
+        # dispatch key as a parameter literally named `mode`, so a kwarg of that
+        # name collides with it ("got multiple values for argument 'mode'").
+        kwargs["spatial_mode"] = str(getattr(args, "satloss_mode", "multiplicative"))
+
+    return kwargs
 
 
 def ensure_list(x: Optional[Sequence[int] | int]) -> List[int]:
@@ -3612,7 +3657,7 @@ def topological_snapshot_iter(
     """
     Shared reconstruction loop for the topological coherence modes
     (gradient_dist, persistence_dist, hilbert_dist, rank_dist, fibered_dist,
-    fibered_dist_multipers).
+    fibered_satloss, fibered_dist_multipers).
 
     Writes meta.json once, then yields, for each requested snapshot,
     ``(snapshot_index, snap_dir, x_gen, x_ref, coords, result)`` where ``result``
@@ -3666,7 +3711,10 @@ def topological_snapshot_iter(
         x_gen = recon_eval[0]
 
         t0 = time.time()
-        result = compute_coherence(args.coherence_mode, x_gen=x_gen, x_ref=x_ref, coords=coords)
+        result = compute_coherence(
+            args.coherence_mode, x_gen=x_gen, x_ref=x_ref, coords=coords,
+            **coherence_mode_kwargs(args),
+        )
         t1 = time.time()
         print(f"Coherence computation time: {t1 - t0:.2f} seconds")
 
@@ -4195,9 +4243,12 @@ def main() -> None:
                     title=f"Spatial map of alignment ({name}) | snapshot {snapshot_index}",
                 )
 
-    elif args.coherence_mode == "persistence_dist":
+    elif args.coherence_mode in ("persistence_dist", "persistence_dist_cubical"):
         # Single-parameter persistence coherence: per-field sublevel/superlevel
         # Wasserstein distances plus connected-component "blob" visualizations.
+        # "persistence_dist_cubical" is the same distance on the cubical complex of
+        # a regular grid (identical key layout, so it shares this branch); its
+        # adjacency matrix is the cubical 1-skeleton rather than the Alpha edges.
         for snapshot_index, snap_dir, x_gen, x_ref, coords, result in topological_snapshot_iter(
             args, eval_dir, checkpoint_path, run_dir, data_path,
             cond_fields, n_obs_list, n_steps, model, dataset, device,
@@ -4445,12 +4496,19 @@ def main() -> None:
                         ),
                     )
 
-    elif args.coherence_mode in ("fibered_dist", "fibered_dist_multipers"):
+    elif args.coherence_mode in (
+        "fibered_dist", "fibered_dist_cubical", "fibered_satloss", "fibered_dist_multipers"
+    ):
         # Pairwise bifiltration fibered-barcode (sliced-Wasserstein matching)
         # coherence: distance heatmaps (degrees 0/1, sublevel/superlevel). The
-        # differentiable "fibered_dist" mode produces the heatmaps only; the
-        # "fibered_dist_multipers" reference mode additionally emits the per-pair
-        # fibered-barcode diagnostics (which need the multipers Slicer).
+        # differentiable "fibered_dist" mode produces the heatmaps only;
+        # "fibered_dist_cubical" is the same distance on the cubical complex of a
+        # regular grid (identical key layout, so it shares this branch);
+        # "fibered_satloss" is the spatially-aware variant with the same key layout
+        # (so it shares this whole branch); the "fibered_dist_multipers" reference
+        # mode additionally emits the per-pair fibered-barcode diagnostics (which
+        # need the multipers Slicer).
+        fibered_rows: List[Dict[str, Any]] = []
         for snapshot_index, snap_dir, x_gen, x_ref, coords, result in topological_snapshot_iter(
             args, eval_dir, checkpoint_path, run_dir, data_path,
             cond_fields, n_obs_list, n_steps, model, dataset, device,
@@ -4460,6 +4518,22 @@ def main() -> None:
             fibered_sublevel_np   = result["fibered_distance_sublevel"].detach().cpu().numpy()
             fibered_superlevel_np = result["fibered_distance_superlevel"].detach().cpu().numpy()
             num_dirs = int(result["fibered_num_directions"].detach().cpu())
+
+            # The heatmaps carry the scalar marginals only in their titles, which
+            # makes run-to-run comparison (e.g. fibered_dist vs fibered_satloss, or
+            # a lambda sweep) impossible to read back. Record them per snapshot.
+            fibered_rows.append({
+                "snapshot_index": int(snapshot_index),
+                "num_directions": num_dirs,
+                "marginal_fibered_sublevel":      float(result["marginal_fibered_sublevel"].detach().cpu()),
+                "marginal_fibered_superlevel":    float(result["marginal_fibered_superlevel"].detach().cpu()),
+                "marginal_fibered_sublevel_h1":   float(result["marginal_fibered_sublevel_h1"].detach().cpu()),
+                "marginal_fibered_superlevel_h1": float(result["marginal_fibered_superlevel_h1"].detach().cpu()),
+                "fibered_distance_sublevel":      fibered_sublevel_np.tolist(),
+                "fibered_distance_superlevel":    fibered_superlevel_np.tolist(),
+                **({"lambda_spatial": float(result["fibered_lambda_spatial"].detach().cpu())}
+                   if "fibered_lambda_spatial" in result else {}),
+            })
             save_pairwise_heatmap(
                 snap_dir / "1b_fibered_distance_sublevel.png",
                 fibered_sublevel_np,
@@ -4486,6 +4560,8 @@ def main() -> None:
                 eval_field_names,
                 title=f"Fibered matching distance (superlevel, H1, {num_dirs} dirs) | snapshot {snapshot_index} | mean={float(result['marginal_fibered_superlevel_h1'].detach().cpu()):.3e}",
             )
+            fibered_rows[-1]["fibered_distance_sublevel_h1"]   = fibered_sublevel_h1_np.tolist()
+            fibered_rows[-1]["fibered_distance_superlevel_h1"] = fibered_superlevel_h1_np.tolist()
             # Per-pair fibered-barcode visualizations for the first two channels
             # (ch4 & co), both levels, for H0 and H1. Each figure fibers the
             # generated and reference persistence modules along a fan of monotone
@@ -4536,7 +4612,18 @@ def main() -> None:
                         ),
                     )
 
-
+        # Scalar marginals and full C x C matrices for every snapshot, so runs can
+        # be compared numerically (fibered_dist vs fibered_satloss, lambda sweeps)
+        # instead of by reading figure titles.
+        save_json(eval_dir / "fibered_metrics.json", {
+            "coherence_mode": args.coherence_mode,
+            "field_names": list(eval_field_names),
+            "satloss_lambda": (float(args.satloss_lambda)
+                               if args.coherence_mode == "fibered_satloss" else None),
+            "satloss_mode": (str(args.satloss_mode)
+                             if args.coherence_mode == "fibered_satloss" else None),
+            "snapshots": fibered_rows,
+        })
 
     print(f"\n[*] Coherence evaluation saved to: {eval_dir}\n")
 

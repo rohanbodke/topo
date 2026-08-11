@@ -133,24 +133,30 @@ def _fibered_matching_distance(
     return float(np.mean(dists)) if dists else 0.0
 
 
-def _fibered_axis_bounds(vals_gen: np.ndarray, vals_ref: np.ndarray) -> Tuple[float, float]:
-    """Shared (lo, hi) min-max range for one field, pooled over gen and ref.
+def _fibered_axis_bounds(vals_ref: np.ndarray) -> Tuple[float, float]:
+    """(lo, hi) min-max range for one field, taken from the reference alone.
 
-    Pooling the generated and reference values keeps both modules in one common
-    coordinate frame so their matching distance stays meaningful after
-    normalization (see :func:`_fibered_slicer`). Degenerate/constant fields fall
-    back to a unit span.
+    The same range is then applied to both modules so they share one coordinate
+    frame (see :func:`_fibered_slicer`). Deriving it from the reference rather than
+    pooling gen and ref keeps the generated field from setting part of its own
+    divisor; this matches ``fibered_dist._norm``, which the two implementations are
+    verified against each other on. Degenerate/constant fields fall back to a unit
+    span.
     """
-    combined = np.concatenate([np.asarray(vals_gen), np.asarray(vals_ref)])
-    lo = float(np.min(combined))
-    hi = float(np.max(combined))
+    ref = np.asarray(vals_ref)
+    lo = float(np.min(ref))
+    hi = float(np.max(ref))
     if not (np.isfinite(lo) and np.isfinite(hi)) or hi <= lo:
         hi = lo + 1e-6
     return lo, hi
 
 
 def _minmax_scale(vals: np.ndarray, bounds: Tuple[float, float]) -> np.ndarray:
-    """Map ``vals`` into [0, 1] using the shared ``(lo, hi)`` range."""
+    """Apply the reference-derived ``(lo, hi)`` affine map.
+
+    The reference lands in [0, 1]; generated values outside the reference range map
+    outside it, deliberately unclipped so an amplitude mismatch stays visible.
+    """
     lo, hi = bounds
     span = hi - lo
     if not np.isfinite(span) or span <= 0:
@@ -173,13 +179,13 @@ def _fibered_slicer(
     fibers the module along sampled lines directly in the shared (field_i,
     field_j) value plane, so the continuous filtration values are kept.
 
-    When ``bounds_i``/``bounds_j`` are given, each field is min-max normalized to
-    [0, 1] first. The two fields generally live on very different raw scales, so
-    without this the sampled monotone lines would be dominated by whichever field
-    has the larger magnitude; normalizing balances the two axes. The bounds must
-    be *shared* between the generated and reference slicers of a pair (pool them
-    with :func:`_fibered_axis_bounds`) so both modules land in the same coordinate
-    frame and their matching distance remains a fair comparison.
+    When ``bounds_i``/``bounds_j`` are given, each field is min-max normalized
+    first. The two fields generally live on very different raw scales, so without
+    this the sampled monotone lines would be dominated by whichever field has the
+    larger magnitude; normalizing balances the two axes. The bounds must be the
+    *same* for the generated and reference slicers of a pair (take them from the
+    reference with :func:`_fibered_axis_bounds`) so both modules land in the same
+    coordinate frame and their matching distance remains a fair comparison.
     """
     if bounds_i is not None:
         vi = _minmax_scale(vi, bounds_i)
@@ -216,10 +222,10 @@ def _fibered_pair_matrix(
     out = np.zeros((C, C), dtype=np.float32)
     for i in range(C):
         for j in range(i + 1, C):
-            # Shared per-axis min-max ranges (pooled over gen and ref) so both
-            # fields are normalized to [0, 1] in one common coordinate frame.
-            bounds_i = _fibered_axis_bounds(x_gen_np[:, i], x_ref_np[:, i])
-            bounds_j = _fibered_axis_bounds(x_gen_np[:, j], x_ref_np[:, j])
+            # Per-axis min-max ranges taken from the reference, applied to both
+            # fields so they share one coordinate frame.
+            bounds_i = _fibered_axis_bounds(x_ref_np[:, i])
+            bounds_j = _fibered_axis_bounds(x_ref_np[:, j])
             vi_gen = _minmax_scale(x_gen_np[:, i], bounds_i)
             vj_gen = _minmax_scale(x_gen_np[:, j], bounds_j)
             vi_ref = _minmax_scale(x_ref_np[:, i], bounds_i)
@@ -347,11 +353,11 @@ def compute_fibered_barcode_pair(
     xg = (sign * x_gen).detach().cpu().numpy().astype(np.float64)
     xr = (sign * x_ref).detach().cpu().numpy().astype(np.float64)
 
-    # Shared per-axis min-max ranges (pooled over gen and ref), then normalize
-    # both fields to [0, 1] so the slicer, the fan, and the returned value arrays
-    # share one coordinate frame consistent with the distance matrices.
-    bounds_i = _fibered_axis_bounds(xg[:, field_i], xr[:, field_i])
-    bounds_j = _fibered_axis_bounds(xg[:, field_j], xr[:, field_j])
+    # Per-axis min-max ranges taken from the reference, then applied to both fields
+    # so the slicer, the fan, and the returned value arrays share one coordinate
+    # frame consistent with the distance matrices.
+    bounds_i = _fibered_axis_bounds(xr[:, field_i])
+    bounds_j = _fibered_axis_bounds(xr[:, field_j])
     vi_gen, vi_ref = _minmax_scale(xg[:, field_i], bounds_i), _minmax_scale(xr[:, field_i], bounds_i)
     vj_gen, vj_ref = _minmax_scale(xg[:, field_j], bounds_j), _minmax_scale(xr[:, field_j], bounds_j)
 
