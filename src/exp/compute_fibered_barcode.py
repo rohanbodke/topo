@@ -32,20 +32,25 @@ from typing import Any, Dict, List, Sequence, Tuple
 import numpy as np
 import torch
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-DEMO_DIR = SCRIPT_DIR.parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+SCRIPT_DIR = Path(__file__).resolve().parent   # src/exp -- sibling experiment scripts
+SRC_DIR = SCRIPT_DIR.parent                    # src -- the importable module root
+DEMO_DIR = SRC_DIR.parent                      # demo root, for default output paths
+# Both go on the path: siblings live here, but the modules they import
+# (evaluate_coherence, coherence_common, ...) live one level up in src/. SCRIPT_DIR
+# is inserted last so it wins if a module name ever exists in both.
+for _path in (SRC_DIR, SCRIPT_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
 import evaluate_coherence as EC
 import eval_topo_trainmatched as ETT
 from coherence_common import (
     _base_simplices,
-    _diagram_wasserstein_diff,
     _fibered_line_fan,
     _lower_star_diagram_tensor,
     _lower_star_generators,
 )
+from obsolete.coherence_common_obsolete import _diagram_wasserstein_diff
 
 
 def parse_args() -> argparse.Namespace:
@@ -195,7 +200,7 @@ def main() -> None:
     print(f"[*] building Alpha complex on {coords_np.shape[0]} points ...", flush=True)
     t0 = time.time()
     base = _base_simplices(torch.as_tensor(coords_np, dtype=torch.float64))
-    print(f"[*] complex built in {time.time() - t0:.1f}s ({len(base.simplices)} simplices)")
+    print(f"[*] complex built in {time.time() - t0:.1f}s ({base.n_simplices} simplices)")
 
     # ---- fibered barcodes --------------------------------------------------
     degrees = tuple(int(d) for d in args.degrees)

@@ -61,11 +61,11 @@ import torch
 from coherence_common import (
     _base_cubical,
     _cubical_generators,
-    _diagram_wasserstein_diff,
     _fibered_line_fan,
     _lower_star_diagram_tensor,
     _offdiag_mean,
 )
+from obsolete.coherence_common_obsolete import _diagram_wasserstein_diff
 
 
 def _fibered_distance_matrices(

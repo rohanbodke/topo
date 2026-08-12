@@ -20,7 +20,7 @@
 # A) NEW run identity and device
 # ==========================================================
 # Demo_Num controls the new output folder, not the source checkpoint.
-Demo_Num: 41
+Demo_Num: 43
 device_ids: [0]
 save_dir: "Save_TrainedModel/ffm_tc_pointcloud"
 
@@ -77,7 +77,7 @@ num_workers : 4
 # optimum before the second moment calibrates, which shows up as a data-loss jump
 # in epoch 1 that later epochs never fully recover.
 # Set to a few hundred steps (one epoch is ~len(train_loader) steps).
-lr_warmup_steps: 0
+lr_warmup_steps: 500
 lr_warmup_start_factor: 0.01   # LR multiplier at step 1, ramps linearly to 1.0
 
 # Fresh fraction of the training split used each epoch.
@@ -166,6 +166,24 @@ coherence_use_denorm: false
 # G2) Topological coherence loss decomposition
 # These mirror section G but drive the differentiable TopologicalLoss
 # (persistence self term + fibered-barcode mutual term).
+#
+# Both terms are computed by the spatially-aware ("SATLoss") backends. With
+# topo_satloss_lambda_* at 0.0 (the default, see below) the spatial term drops out
+# bitwise -- same distances, same gradients -- so these keys only matter once a
+# lambda is raised above zero.
+#
+# Both terms use the L1 ground metric (|db| + |dd|, diagonal cost = bar length)
+# and both min-max normalize each field against its reference before building the
+# filtration. For the mutual term that is fibered_dist exactly, and for the self
+# term persistence_dist exactly -- that mode was aligned to L1 on normalized values
+# to match. Note this changed the self term's scale relative to older runs, so
+# topo_self_weight_deg* needs retuning: on the 128x128 data the self term dropped
+# by roughly the per-channel reference range (~2.5-9x, channel dependent).
+#
+# The normalization makes the term depend on field *shape* rather than units, and
+# puts channels on a common scale before the channel mean (previously a wide-range
+# channel dominated it). It does not make the two lambdas interchangeable -- see
+# the persistence_satloss module docstring.
 # ==========================================================
 # self   = per-field single-parameter persistence-diagram Wasserstein distance
 # mutual = pairwise fibered-barcode matching distance over field pairs
@@ -175,18 +193,18 @@ coherence_use_denorm: false
 topo_enabled: true
 topo_self_weight_deg0: 1.0
 topo_self_weight_deg1: 1.0
-topo_mutual_weight_deg0: 0.5
-topo_mutual_weight_deg1: 0.5
+topo_mutual_weight_deg0: 0.2
+topo_mutual_weight_deg1: 0.2
 topo_channel_weights: null  # optional list of per-channel weights for the self term
 
 # true = average sublevel and superlevel (negated-field) filtrations for every
 # term, matching the evaluation diagnostics. false = sublevel only.
 topo_include_superlevel: true
 
-# Single-parameter persistence self term (persistence_dist).
+# Single-parameter persistence self term (persistence_satloss).
 topo_persistence_order: 1.0 # Wasserstein order
 
-# Fibered-barcode mutual term (fibered_dist). num_directions sets how many slice
+# Fibered-barcode mutual term (fibered_satloss). num_directions sets how many slice
 # lines the barcode matching cost is averaged over (shared by both degrees).
 topo_fibered_num_directions: 4
 
@@ -207,14 +225,56 @@ topo_fibered_num_directions: 4
 topo_fibered_line_sampling: "random"   # choices: "fan", "random"
 topo_fibered_line_seed: null
 
+# Spatially-aware matching ("SATLoss"). Without it, bars are matched purely by
+# their (birth, death) coordinates -- nothing in the objective knows WHERE a
+# feature lives, so a basin reproduced at the wrong end of the domain with the
+# right depth costs nothing. That is correct for a persistence *metric* but leaves
+# the *objective* underdetermined: gradient descent reaches the nearest field whose
+# diagrams match rather than the reference one. Empirically it shows up as
+# manufactured cross-field structure (annuli in the weakly-constrained field placed
+# to line up with the well-constrained one). These lambdas add the domain
+# separation of each matched pair's creators (birth vertices) to the matching cost,
+# normalized by the domain's bounding-box diagonal so the scale is dataset-
+# independent (s ~ [0, 1], 1.0 = opposite corners).
+#
+# 0.0 = OFF, and exactly so: the spatial weight becomes the constant 1, giving
+# bitwise-identical distances and gradients to the plain (non-spatial) L1
+# objective -- fibered_dist for the mutual term, persistence_dist for the self
+# term (see the note above section G2). That makes 0.0 both the safe default and
+# the ablation control for a lambda sweep. Raise gradually -- the spatial term only ever raises
+# off-diagonal matching costs, so too large a lambda makes destroying a feature and
+# creating a new one cheaper than matching it slightly out of place.
+#
+# Separate lambdas because the two terms are on different scales and catch
+# different failures: self = per field (a feature in the wrong place), mutual =
+# per field pair (manufactured cross-field structure).
+topo_satloss_lambda_self: 0.2
+topo_satloss_lambda_mutual: 0.4
+
+# How the spatial term enters the matching cost (shared by both terms):
+#   "multiplicative" = scale the diagram distance by (1 + lambda*s). The SATLoss
+#                      reading. Reshapes WHICH bars get matched, but vanishes
+#                      wherever the diagram cost already does, so it cannot by
+#                      itself penalize a perfectly reproduced feature in the wrong
+#                      place. The right default for comparability.
+#   "additive"       = add lambda*s, which stays nonzero there. Use when the
+#                      ambiguity being targeted is positional rather than metric.
+#                      Under the mutual term's L1 ground metric this is exactly
+#                      Soler's geometric lifting.
+topo_satloss_mode: "additive"   # choices: "multiplicative", "additive"
+
 # false = normalized model space. true = physical units using dataset mean/std.
+# NOTE: inert for the topological loss. Both terms min-max normalize each field
+# against its reference before building the filtration, and that undoes any
+# positive per-channel affine map -- so denormalizing changes nothing here. Kept
+# for signature parity with the distributional coherence loss above.
 topo_use_denorm: false
 
 # Complex both topological terms are built on.
-#   alpha   = Alpha complex of the point cloud (persistence_dist / fibered_dist).
-#             Works for any geometry; the safe default.
-#   cubical = cubical complex of the regular grid (persistence_dist_cubical /
-#             fibered_dist_cubical). Requires gridded coords such as the 128x128
+#   alpha   = Alpha complex of the point cloud (persistence_satloss /
+#             fibered_satloss). Works for any geometry; the safe default.
+#   cubical = cubical complex of the regular grid (persistence_satloss_cubical /
+#             fibered_satloss_cubical). Requires gridded coords such as the 128x128
 #             active-emulsion data (Dataset/data_half_885), where it is the
 #             canonical choice -- the Alpha complex would split each grid square
 #             along an arbitrarily tie-broken diagonal -- and is also faster

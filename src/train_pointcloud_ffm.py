@@ -377,6 +377,22 @@ def parse_args():
     p.add_argument("--topo-fibered-line-seed", dest="topo_fibered_line_seed",
                    type=int, default=None,
                    help="Seed for --topo-fibered-line-sampling random. Defaults to --seed.")
+    p.add_argument("--topo-satloss-lambda-self", dest="topo_satloss_lambda_self",
+                   type=float, default=0.0,
+                   help=("Strength of the spatially-aware (SATLoss) creator-separation term "
+                         "in the persistence self term. 0.0 reproduces the plain "
+                         "persistence_dist objective bitwise, so it is the ablation control."))
+    p.add_argument("--topo-satloss-lambda-mutual", dest="topo_satloss_lambda_mutual",
+                   type=float, default=0.0,
+                   help=("Strength of the creator-separation term in the fibered mutual term. "
+                         "0.0 reproduces the plain fibered_dist objective bitwise."))
+    p.add_argument("--topo-satloss-mode", dest="topo_satloss_mode", type=str,
+                   default="multiplicative", choices=["multiplicative", "additive"],
+                   help=("How the spatial term enters the matching cost, shared by both "
+                         "topological terms. 'multiplicative' scales the diagram distance by "
+                         "(1 + lambda*s) (SATLoss-style); 'additive' adds lambda*s, which under "
+                         "the mutual term's L1 ground metric is the geometric lifting of the "
+                         "diagram metric."))
     p.add_argument("--topo-use-denorm", dest="topo_use_denorm",
                    action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--topo-filtration-complex", dest="topo_filtration_complex", type=str,
@@ -671,6 +687,9 @@ def build_topological_loss_config(args) -> TopologicalLossConfig:
         fibered_num_directions=int(args.topo_fibered_num_directions),
         fibered_line_sampling=str(getattr(args, "topo_fibered_line_sampling", "fan")),
         fibered_line_seed=None if line_seed is None else int(line_seed),
+        satloss_lambda_self=float(getattr(args, "topo_satloss_lambda_self", 0.0)),
+        satloss_lambda_mutual=float(getattr(args, "topo_satloss_lambda_mutual", 0.0)),
+        satloss_mode=str(getattr(args, "topo_satloss_mode", "multiplicative")),
         use_denorm=bool(args.topo_use_denorm),
         filtration_complex=str(getattr(args, "topo_filtration_complex", "alpha")),
     )

@@ -312,21 +312,27 @@ def parse_args() -> argparse.Namespace:
                    help="Add lambda_pairwise * pairwise_mean into mode_score when pairwise diagnostics are enabled.")
     p.add_argument("--exclude-axis-projections-when-marginal-included", action=argparse.BooleanOptionalAction, default=True,
                    help="When canonical axes are in the top-k projection bank, exclude them from joint scoring if lambda_marg is nonzero.")
-    # fibered_satloss: spatially-aware fibered matching (see src/fibered_satloss.py).
+    # The spatially-aware modes (see SATLOSS_MODES): the fibered and
+    # single-parameter families, each with an Alpha-complex and a cubical-complex
+    # backend. All four take the same two spatial parameters, so a lambda sweep
+    # means the same thing for any of them.
     p.add_argument("--satloss-lambda", dest="satloss_lambda", type=float, default=1.0,
-                   help=("Strength of the creator-separation term for --coherence-mode "
-                         "fibered_satloss. 0.0 reproduces fibered_dist exactly, so it is "
-                         "the natural ablation control."))
+                   help=("Strength of the creator-separation term for the --coherence-mode "
+                         "*_satloss modes (fibered_satloss, fibered_satloss_cubical, "
+                         "persistence_satloss, persistence_satloss_cubical). 0.0 reproduces "
+                         "the corresponding plain mode exactly, so it is the natural "
+                         "ablation control."))
     p.add_argument("--satloss-mode", dest="satloss_mode", type=str, default="multiplicative",
                    choices=["multiplicative", "additive"],
-                   help=("How the spatial term enters the matching cost for fibered_satloss. "
-                         "'multiplicative' scales the diagram distance by (1 + lambda*s) "
-                         "(SATLoss-style); 'additive' adds lambda*s, which under the L1 "
-                         "ground metric is the geometric lifting of the diagram metric."))
+                   help=("How the spatial term enters the matching cost for the *_satloss "
+                         "modes. 'multiplicative' scales the diagram distance by "
+                         "(1 + lambda*s) (SATLoss-style); 'additive' adds lambda*s, which "
+                         "under the L1 ground metric is the geometric lifting of the "
+                         "diagram metric."))
     p.add_argument("--fibered-num-directions", dest="fibered_num_directions", type=int, default=None,
-                   help=("Slice lines per field pair for fibered_dist / fibered_satloss. "
-                         "Defaults to the evaluator default (32) when unset. Keep this equal "
-                         "across runs being compared."))
+                   help=("Slice lines per field pair for the fibered_* modes. Defaults to the "
+                         "evaluator default (32) when unset. Keep this equal across runs being "
+                         "compared."))
 
     p.add_argument("--num-directions", type=int, default=None,
                    help="Number of joint channel directions. Defaults depend on --joint-method.")
@@ -352,11 +358,21 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+# The spatially-aware modes, which are exactly the ones that accept
+# --satloss-lambda / --satloss-mode. Each family has an Alpha-complex and a
+# cubical-complex backend; the spatial parameterization is identical across all
+# four, so a lambda sweep means the same thing for any of them.
+SATLOSS_MODES = (
+    "persistence_satloss", "persistence_satloss_cubical",
+    "fibered_satloss", "fibered_satloss_cubical",
+)
+
+
 def coherence_mode_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     """Extra keyword arguments for the active coherence mode's compute function.
 
     Most topological modes take only (x_gen, x_ref, coords). The fibered modes
-    additionally accept a direction count, and ``fibered_satloss`` accepts the
+    additionally accept a direction count, and the ``*_satloss`` modes accept the
     spatial weighting parameters. Options are only forwarded when explicitly set,
     so unset flags leave each mode on its own documented default rather than
     silently re-parameterizing it.
@@ -365,13 +381,14 @@ def coherence_mode_kwargs(args: argparse.Namespace) -> Dict[str, Any]:
     mode = str(args.coherence_mode)
 
     if mode in (
-        "fibered_dist", "fibered_dist_cubical", "fibered_satloss", "fibered_dist_multipers"
+        "fibered_dist", "fibered_dist_cubical", "fibered_satloss",
+        "fibered_satloss_cubical", "fibered_dist_multipers"
     ):
         num_dirs = getattr(args, "fibered_num_directions", None)
         if num_dirs is not None:
             kwargs["num_directions"] = int(num_dirs)
 
-    if mode == "fibered_satloss":
+    if mode in SATLOSS_MODES:
         kwargs["lambda_spatial"] = float(getattr(args, "satloss_lambda", 1.0))
         # Deliberately "spatial_mode", not "mode": compute_coherence takes the
         # dispatch key as a parameter literally named `mode`, so a kwarg of that
@@ -3656,8 +3673,9 @@ def topological_snapshot_iter(
 ):
     """
     Shared reconstruction loop for the topological coherence modes
-    (gradient_dist, persistence_dist, hilbert_dist, rank_dist, fibered_dist,
-    fibered_satloss, fibered_dist_multipers).
+    (gradient_dist, hilbert_dist, rank_dist, fibered_dist_multipers, and the
+    persistence_* / fibered_* families in all four
+    {plain, satloss} x {Alpha, cubical} combinations).
 
     Writes meta.json once, then yields, for each requested snapshot,
     ``(snapshot_index, snap_dir, x_gen, x_ref, coords, result)`` where ``result``
@@ -4243,12 +4261,18 @@ def main() -> None:
                     title=f"Spatial map of alignment ({name}) | snapshot {snapshot_index}",
                 )
 
-    elif args.coherence_mode in ("persistence_dist", "persistence_dist_cubical"):
+    elif args.coherence_mode in (
+        "persistence_dist", "persistence_dist_cubical",
+        "persistence_satloss", "persistence_satloss_cubical",
+    ):
         # Single-parameter persistence coherence: per-field sublevel/superlevel
-        # Wasserstein distances plus connected-component "blob" visualizations.
-        # "persistence_dist_cubical" is the same distance on the cubical complex of
-        # a regular grid (identical key layout, so it shares this branch); its
-        # adjacency matrix is the cubical 1-skeleton rather than the Alpha edges.
+        # Wasserstein distances plus connected-component "blob" visualizations. All
+        # four backends -- {plain, spatially-aware} x {Alpha, cubical} -- share this
+        # branch because they share the key layout. The "*_cubical" ones compute the
+        # same distance on the cubical complex of a regular grid, and their adjacency
+        # matrix is the cubical 1-skeleton rather than the Alpha edges; the
+        # "*_satloss" ones weight the diagram matching by creator separation.
+        persistence_rows: List[Dict[str, Any]] = []
         for snapshot_index, snap_dir, x_gen, x_ref, coords, result in topological_snapshot_iter(
             args, eval_dir, checkpoint_path, run_dir, data_path,
             cond_fields, n_obs_list, n_steps, model, dataset, device,
@@ -4256,6 +4280,20 @@ def main() -> None:
             persistence_distance_sublevel_np = result["persistence_distance_sublevel"].detach().cpu().numpy()
             persistence_distance_superlevel_np = result["persistence_distance_superlevel"].detach().cpu().numpy()
             adjacency = result["adjacency_matrix"]
+
+            # The bar charts carry the scalar marginals only in their titles, which
+            # makes run-to-run comparison (e.g. persistence_dist vs
+            # persistence_satloss, or a lambda sweep) impossible to read back.
+            # Record them per snapshot.
+            persistence_rows.append({
+                "snapshot_index": int(snapshot_index),
+                "marginal_persistence_sublevel":   float(result["marginal_persistence_sublevel"].detach().cpu()),
+                "marginal_persistence_superlevel": float(result["marginal_persistence_superlevel"].detach().cpu()),
+                "persistence_distance_sublevel":   persistence_distance_sublevel_np.tolist(),
+                "persistence_distance_superlevel": persistence_distance_superlevel_np.tolist(),
+                **({"lambda_spatial": float(result["persistence_lambda_spatial"].detach().cpu())}
+                   if "persistence_lambda_spatial" in result else {}),
+            })
 
             save_per_channel_bar(
                 snap_dir / "1_persistence_distance_sublevel.png",
@@ -4286,6 +4324,19 @@ def main() -> None:
                         superlevel=superlevel,
                         point_size=1.0,
                     )
+
+        # Scalar marginals and full per-field vectors for every snapshot, so runs
+        # can be compared numerically (persistence_dist vs persistence_satloss,
+        # lambda sweeps) instead of by reading figure titles.
+        save_json(eval_dir / "persistence_metrics.json", {
+            "coherence_mode": args.coherence_mode,
+            "field_names": list(eval_field_names),
+            "satloss_lambda": (float(args.satloss_lambda)
+                               if args.coherence_mode in SATLOSS_MODES else None),
+            "satloss_mode": (str(args.satloss_mode)
+                             if args.coherence_mode in SATLOSS_MODES else None),
+            "snapshots": persistence_rows,
+        })
 
     elif args.coherence_mode == "hilbert_dist":
         # Pairwise bifiltration Hilbert-function coherence: distance and EMD
@@ -4497,17 +4548,18 @@ def main() -> None:
                     )
 
     elif args.coherence_mode in (
-        "fibered_dist", "fibered_dist_cubical", "fibered_satloss", "fibered_dist_multipers"
+        "fibered_dist", "fibered_dist_cubical", "fibered_satloss",
+        "fibered_satloss_cubical", "fibered_dist_multipers"
     ):
         # Pairwise bifiltration fibered-barcode (sliced-Wasserstein matching)
-        # coherence: distance heatmaps (degrees 0/1, sublevel/superlevel). The
-        # differentiable "fibered_dist" mode produces the heatmaps only;
-        # "fibered_dist_cubical" is the same distance on the cubical complex of a
-        # regular grid (identical key layout, so it shares this branch);
-        # "fibered_satloss" is the spatially-aware variant with the same key layout
-        # (so it shares this whole branch); the "fibered_dist_multipers" reference
-        # mode additionally emits the per-pair fibered-barcode diagnostics (which
-        # need the multipers Slicer).
+        # coherence: distance heatmaps (degrees 0/1, sublevel/superlevel). All four
+        # differentiable backends -- {plain, spatially-aware} x {Alpha, cubical} --
+        # share this branch because they share the key layout, and all produce the
+        # heatmaps only. The "*_cubical" ones compute the same distance on the
+        # cubical complex of a regular grid; the "*_satloss" ones weight each
+        # per-line barcode matching by creator separation. The
+        # "fibered_dist_multipers" reference mode additionally emits the per-pair
+        # fibered-barcode diagnostics (which need the multipers Slicer).
         fibered_rows: List[Dict[str, Any]] = []
         for snapshot_index, snap_dir, x_gen, x_ref, coords, result in topological_snapshot_iter(
             args, eval_dir, checkpoint_path, run_dir, data_path,
@@ -4619,9 +4671,9 @@ def main() -> None:
             "coherence_mode": args.coherence_mode,
             "field_names": list(eval_field_names),
             "satloss_lambda": (float(args.satloss_lambda)
-                               if args.coherence_mode == "fibered_satloss" else None),
+                               if args.coherence_mode in SATLOSS_MODES else None),
             "satloss_mode": (str(args.satloss_mode)
-                             if args.coherence_mode == "fibered_satloss" else None),
+                             if args.coherence_mode in SATLOSS_MODES else None),
             "snapshots": fibered_rows,
         })
 

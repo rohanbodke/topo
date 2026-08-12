@@ -4,11 +4,17 @@ Single-parameter persistence coherence on a **cubical** complex
 
 The grid-native twin of :mod:`persistence_dist`, and the "self" (per-field)
 counterpart of :mod:`fibered_dist_cubical`'s "mutual" (per-pair) term. The
-distance is unchanged: for each scalar field the order-1, L2-ground-metric
-Wasserstein distance between the sublevel (and, on the negated fields,
-superlevel) lower-star persistence diagrams, finite bars only. Only the complex
-the filtration is built on changes -- the cubical complex of the regular grid
-instead of the Alpha complex of the point cloud.
+distance is unchanged: for each scalar field, min-max normalized against its
+reference, the order-1, L1-ground-metric Wasserstein distance between the
+sublevel (and, on the negated fields, superlevel) lower-star persistence
+diagrams, essential bars included under a shared cap. Only the complex the
+filtration is built on changes -- the cubical complex of the regular grid instead
+of the Alpha complex of the point cloud.
+
+As with the Alpha-complex twin, the L1 ground metric and the reference min-max
+normalization make this module the exact ``lambda_spatial=0.0`` baseline of
+:mod:`persistence_satloss_cubical`; see the "Relation to ``persistence_satloss``"
+note in :mod:`persistence_dist`, which applies here verbatim.
 
 Why a separate complex. On a perfectly regular grid the Delaunay triangulation
 underlying the Alpha complex is degenerate: every grid square has four cocircular
@@ -35,17 +41,17 @@ from __future__ import annotations
 
 from typing import Dict, List, Sequence
 
-import numpy as np
 import torch
 from scipy.sparse import csr_matrix
 
 from coherence_common import (
     _base_cubical,
     _cubical_generators,
-    _diagram_wasserstein_diff,
     _lower_star_diagram_tensor,
+    _reference_minmax,
     compute_cubical_adjacency_matrix,
 )
+from obsolete.coherence_common_obsolete import _diagram_wasserstein_diff
 
 
 def differentiable_persistence_cubical_distance(
@@ -57,12 +63,13 @@ def differentiable_persistence_cubical_distance(
 ) -> torch.Tensor:
     """Autograd-differentiable per-field persistence distance on the cubical complex.
 
-    For each scalar field the degree-``dim`` lower-star persistence diagram of the
-    generated and reference values is built on the cubical complex of the grid
-    recovered from ``coords``, and their order-``order`` Wasserstein distance (L2
-    ground metric, finite bars only) is returned. With detached inputs it
-    reproduces the detached GUDHI Wasserstein values; with autograd-tracked inputs
-    it backpropagates to the field values.
+    For each scalar field, min-max normalized against its reference, the
+    degree-``dim`` lower-star persistence diagram of the generated and reference
+    values is built on the cubical complex of the grid recovered from ``coords``,
+    and their order-``order`` Wasserstein distance (L1 ground metric, essential
+    bars included under a shared cap) is returned. With detached inputs it
+    reproduces the detached GUDHI Wasserstein values (``internal_p=1``); with
+    autograd-tracked inputs it backpropagates to the field values.
 
     Args:
         x_gen: Generated field values, shape (N, C).
@@ -97,9 +104,11 @@ def differentiable_persistence_cubical_distances(
     ``dims=(0, 1)`` yields the H0 and H1 per-field distances for roughly the price
     of one reduction.
 
-    Essential bars are dropped (``cap=None``), matching the finite-only diagrams
-    the Alpha-complex mode compares -- so the two backends differ only in the
-    complex, not in the diagram convention.
+    Essential bars are included with their +inf deaths capped at the largest value
+    either field takes on the channel, matching the diagrams the Alpha-complex mode
+    compares -- so the two backends differ only in the complex, not in the diagram
+    convention. On a full rectangular grid this contributes exactly one bar per H0
+    diagram (the component born at the field's global minimum) and none in H1.
 
     Args:
         x_gen: Generated field values, shape (N, C).
@@ -121,17 +130,23 @@ def differentiable_persistence_cubical_distances(
     dims = tuple(int(d) for d in dims)
     grid = _base_cubical(coords)
     C = x_gen.shape[1]
-    no_essential = np.zeros((0,), np.int64)
+    # Min-max normalize both sides against the reference, exactly as the
+    # Alpha-complex mode and the satloss backends do, so this distance is the
+    # ``lambda_spatial=0.0`` baseline of persistence_satloss_cubical.
+    lo, span = _reference_minmax(x_ref, torch.finfo(x_gen.dtype).eps)
     per_dim: Dict[int, List[torch.Tensor]] = {d: [] for d in dims}
     for c in range(C):
-        vg = x_gen[:, c]
-        vr = x_ref[:, c]
+        vg = (x_gen[:, c] - lo[c]) / span[c]
+        vr = (x_ref[:, c] - lo[c]) / span[c]
         gens_g = _cubical_generators(vg.detach().cpu().numpy(), grid, dims)
         gens_r = _cubical_generators(vr.detach().cpu().numpy(), grid, dims)
-        for d, (fin_g, _), (fin_r, _) in zip(dims, gens_g, gens_r):
-            dgm_g = _lower_star_diagram_tensor(vg, fin_g, no_essential, cap=None)
-            dgm_r = _lower_star_diagram_tensor(vr, fin_r, no_essential, cap=None)
-            per_dim[d].append(_diagram_wasserstein_diff(dgm_g, dgm_r, order=float(order), metric="l2"))
+        # Shared +inf cap for the essential bars, exactly as in the Alpha-complex
+        # mode: the largest value either field takes on this channel.
+        cap = float(max(vg.detach().max().item(), vr.detach().max().item()))
+        for d, (fin_g, ess_g), (fin_r, ess_r) in zip(dims, gens_g, gens_r):
+            dgm_g = _lower_star_diagram_tensor(vg, fin_g, ess_g, cap=cap)
+            dgm_r = _lower_star_diagram_tensor(vr, fin_r, ess_r, cap=cap)
+            per_dim[d].append(_diagram_wasserstein_diff(dgm_g, dgm_r, order=float(order), metric="l1"))
     return {d: torch.stack(per_dim[d]) for d in dims}
 
 

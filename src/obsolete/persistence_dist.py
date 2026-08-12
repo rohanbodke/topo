@@ -1,31 +1,70 @@
 """
 Single-parameter persistence coherence (the ``persistence_dist`` mode).
 
-For each scalar field the order-1, L2-ground-metric Wasserstein distance between
-the sublevel (and, on the negated fields, superlevel) lower-star persistence
-diagrams measures how faithfully the per-field topology is reconstructed. The
-distance is computed with the autograd-differentiable "detach the combinatorics,
-keep the geometry" construction (:func:`differentiable_persistence_distance`), so
-the very same function serves both as an evaluation diagnostic (with detached
-inputs it reproduces the former GUDHI ``wasserstein_distance`` values to machine
-precision) and as a training objective (with autograd-tracked inputs it
-backpropagates to the field values).
+For each scalar field, min-max normalized against its reference, the order-1,
+L1-ground-metric Wasserstein distance between the sublevel (and, on the negated
+fields, superlevel) lower-star persistence diagrams measures how faithfully the
+per-field topology is reconstructed. The distance is computed with the
+autograd-differentiable "detach the combinatorics, keep the geometry"
+construction (:func:`differentiable_persistence_distance`), so the very same
+function serves both as an evaluation diagnostic (with detached inputs it
+reproduces the GUDHI ``wasserstein_distance`` values to machine precision) and as
+a training objective (with autograd-tracked inputs it backpropagates to the field
+values).
+
+Relation to ``persistence_satloss``
+-----------------------------------
+The ground metric and the value normalization here are chosen to match
+:mod:`persistence_satloss` exactly, so that this module *is* that mode's
+``lambda_spatial=0.0`` ablation baseline:
+
+* **L1 ground metric** (``|Δb| + |Δd|``, diagonal cost = bar length), aligning the
+  self term with the fibered mutual term, which has always been L1.
+* **Reference min-max normalization** of both fields before the filtration,
+  ``(x - min(x_ref)) / (max(x_ref) - min(x_ref))`` -- the same affine map the
+  fibered and satloss backends apply. Being monotone with a positive scale it
+  leaves the generators untouched; only the birth/death coordinates move.
+
+With both in place, ``persistence_satloss`` at ``lambda_spatial=0.0`` under
+``spatial_mode="multiplicative"`` reproduces this module bitwise (verified for
+both this and the cubical backend). Note that this module previously used the L2
+ground metric on un-normalized values: numbers from runs that predate the change
+are on a different scale and are not comparable with current ones.
+
+Essential bars
+--------------
+The never-dying (essential) classes are **included**, their +inf deaths capped at
+the largest value either field takes on that channel -- the same convention
+``fibered_dist`` uses per slice line. Because generated and reference share one
+cap, an essential-to-essential match costs the birth difference alone (the death
+coordinates cancel), which is exactly GUDHI's ``keep_essential_parts=True``
+convention; the detached distance reproduces
+``gudhi.wasserstein.wasserstein_distance(..., keep_essential_parts=True)`` to
+machine precision, verified for both this and the cubical backend.
+
+Concretely, in H0 sublevel each field contributes exactly one essential bar (the
+component born at its global minimum), so the distance gains a term equal to the
+offset between the two fields' global minima. The earlier finite-only convention
+discarded that bar and was therefore blind to it: a reconstruction whose field was
+uniformly offset at its extremum scored as well as one that got it right. H1
+carries no essential bars here (the Alpha complex fills the convex hull, the
+cubical complex the grid rectangle), so only H0 is affected in practice.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Sequence
 
-import numpy as np
 import torch
 
 from coherence_common import (
     _base_simplices,
-    _diagram_wasserstein_diff,
     _lower_star_diagram_tensor,
     _lower_star_generators,
+    _reference_minmax,
     compute_adjacency_matrix,
 )
+from obsolete.coherence_common_obsolete import _diagram_wasserstein_diff
 
 
 def differentiable_persistence_distance(
@@ -37,12 +76,13 @@ def differentiable_persistence_distance(
 ) -> torch.Tensor:
     """Autograd-differentiable per-field single-parameter persistence distance.
 
-    For each scalar field the degree-``dim`` lower-star persistence diagram of the
-    generated and reference values is built on the shared Alpha complex of
-    ``coords`` and their order-``order`` Wasserstein distance (L2 ground metric,
-    finite bars only) is returned. With detached inputs it reproduces the detached
-    GUDHI Wasserstein values; with autograd-tracked inputs it backpropagates to the
-    field values.
+    For each scalar field, min-max normalized against its reference, the
+    degree-``dim`` lower-star persistence diagram of the generated and reference
+    values is built on the shared Alpha complex of ``coords`` and their
+    order-``order`` Wasserstein distance (L1 ground metric, essential bars
+    included under a shared cap) is returned. With detached inputs it reproduces
+    the detached GUDHI Wasserstein values (``internal_p=1``); with autograd-tracked
+    inputs it backpropagates to the field values.
 
     Args:
         x_gen: Generated field values, shape (N, C).
@@ -73,6 +113,10 @@ def differentiable_persistence_distances(
     therefore yields the H0 and H1 per-field distances for roughly the price of one
     reduction, halving the work relative to two separate single-degree calls.
 
+    Essential bars are included with their +inf deaths capped at the largest value
+    either field takes on the channel; see the module docstring for what that
+    convention buys and why the cap is shared between the two diagrams.
+
     Args:
         x_gen: Generated field values, shape (N, C).
         x_ref: Reference field values, shape (N, C).
@@ -93,16 +137,26 @@ def differentiable_persistence_distances(
     dims = tuple(int(d) for d in dims)
     base = _base_simplices(coords)
     C = x_gen.shape[1]
+    # Min-max normalize both sides against the reference -- the same affine map
+    # the satloss backends apply (:func:`coherence_common._reference_minmax`), so
+    # this distance is exactly their ``lambda_spatial=0.0`` baseline. The map is
+    # monotone with a positive scale, so the generators are untouched; only the
+    # birth/death coordinates move.
+    lo, span = _reference_minmax(x_ref, torch.finfo(x_gen.dtype).eps)
     per_dim: Dict[int, List[torch.Tensor]] = {d: [] for d in dims}
     for c in range(C):
-        vg = x_gen[:, c]
-        vr = x_ref[:, c]
+        vg = (x_gen[:, c] - lo[c]) / span[c]
+        vr = (x_ref[:, c] - lo[c]) / span[c]
         gens_g = _lower_star_generators(vg.detach().cpu().numpy(), base, dims)
         gens_r = _lower_star_generators(vr.detach().cpu().numpy(), base, dims)
-        for d, (fin_g, _), (fin_r, _) in zip(dims, gens_g, gens_r):
-            dgm_g = _lower_star_diagram_tensor(vg, fin_g, np.zeros((0,), np.int64), cap=None)
-            dgm_r = _lower_star_diagram_tensor(vr, fin_r, np.zeros((0,), np.int64), cap=None)
-            per_dim[d].append(_diagram_wasserstein_diff(dgm_g, dgm_r, order=float(order), metric="l2"))
+        # Shared +inf cap for the essential bars, exactly as in fibered_dist: the
+        # largest value either field takes on this channel. One cap per field, so
+        # every degree read off the same reduction is capped consistently.
+        cap = float(max(vg.detach().max().item(), vr.detach().max().item()))
+        for d, (fin_g, ess_g), (fin_r, ess_r) in zip(dims, gens_g, gens_r):
+            dgm_g = _lower_star_diagram_tensor(vg, fin_g, ess_g, cap=cap)
+            dgm_r = _lower_star_diagram_tensor(vr, fin_r, ess_r, cap=cap)
+            per_dim[d].append(_diagram_wasserstein_diff(dgm_g, dgm_r, order=float(order), metric="l1"))
     return {d: torch.stack(per_dim[d]) for d in dims}
 
 

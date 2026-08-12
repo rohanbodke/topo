@@ -6,22 +6,50 @@ joint sliced-Wasserstein discrepancies plus the RAM reward wrapper) and acts as
 the single dispatch hub -- ``compute_coherence(mode, ...)`` -- over the coherence
 modes. The five topological distance modes each live in their own module:
 
-    - ``gradient_dist``            -> :mod:`gradient_dist`
-    - ``persistence_dist``         -> :mod:`persistence_dist`   (differentiable, Alpha complex)
-    - ``persistence_dist_cubical`` -> :mod:`persistence_dist_cubical` (differentiable, cubical complex)
-    - ``hilbert_dist``             -> :mod:`hilbert_dist`       (multipers)
-    - ``rank_dist``                -> :mod:`rank_dist`          (multipers)
-    - ``fibered_dist``             -> :mod:`fibered_dist`       (differentiable, Alpha complex)
-    - ``fibered_dist_cubical``     -> :mod:`fibered_dist_cubical` (differentiable, cubical complex)
-    - ``fibered_dist_multipers``   -> :mod:`fibered_dist_multipers` (multipers reference + barcode viz)
+    - ``gradient_dist``               -> :mod:`obsolete.gradient_dist`
+    - ``persistence_dist``            -> :mod:`obsolete.persistence_dist`   (differentiable, Alpha complex)
+    - ``persistence_dist_cubical``    -> :mod:`obsolete.persistence_dist_cubical` (differentiable, cubical complex)
+    - ``persistence_satloss``         -> :mod:`persistence_satloss` (spatially-aware persistence_dist)
+    - ``persistence_satloss_cubical`` -> :mod:`persistence_satloss_cubical` (spatially-aware, cubical complex)
+    - ``hilbert_dist``                -> :mod:`obsolete.hilbert_dist` (multipers)
+    - ``rank_dist``                   -> :mod:`obsolete.rank_dist`    (multipers)
+    - ``fibered_dist``                -> :mod:`obsolete.fibered_dist`       (differentiable, Alpha complex)
+    - ``fibered_dist_cubical``        -> :mod:`obsolete.fibered_dist_cubical` (differentiable, cubical complex)
+    - ``fibered_satloss``             -> :mod:`fibered_satloss`    (spatially-aware fibered_dist)
+    - ``fibered_satloss_cubical``     -> :mod:`fibered_satloss_cubical` (spatially-aware, cubical complex)
+    - ``fibered_dist_multipers``      -> :mod:`fibered_dist_multipers` (multipers reference + barcode viz)
+
+Seven of these modules live under ``src/obsolete/`` -- the four plain
+(non-spatially-aware) persistence/fibered modules, which the satloss modes
+supersede as training objectives, plus ``gradient_dist``, ``hilbert_dist`` and
+``rank_dist``, which the fibered family superseded as the cross-field coherence
+measure. All seven stay registered and runnable; see :mod:`obsolete` for why each
+was retired.
 
 The single-parameter persistence and fibered distances are differentiable by
-default (``persistence_dist`` / ``fibered_dist``). The ``*_dist_cubical`` modes
-compute those same two distances -- the per-field ("self") persistence distance
-and the per-pair ("mutual") fibered matching distance -- on the cubical complex
-of a regular grid instead of the Alpha complex of the point cloud; they are the
-appropriate (and cheaper) choice for grid-native datasets such as the 128x128
-active-emulsion data. The fibered ``multipers`` reference lives under the separate
+default (``persistence_dist`` / ``fibered_dist``). Two orthogonal choices vary on
+top of each one -- which complex the filtration is built on, and whether the
+diagram matching is spatially aware -- and each of the four combinations is its
+own mode:
+
+===================  ==========================  ==================================
+                     Alpha complex               cubical complex
+===================  ==========================  ==================================
+plain matching       ``persistence_dist``        ``persistence_dist_cubical``
+                     ``fibered_dist``            ``fibered_dist_cubical``
+spatial matching     ``persistence_satloss``     ``persistence_satloss_cubical``
+                     ``fibered_satloss``         ``fibered_satloss_cubical``
+===================  ==========================  ==================================
+
+The ``*_cubical`` modes compute the same distance as their Alpha-complex twin --
+the per-field ("self") persistence distance and the per-pair ("mutual") fibered
+matching distance -- on the cubical complex of a regular grid instead of the Alpha
+complex of the point cloud; they are the appropriate (and cheaper) choice for
+grid-native datasets such as the 128x128 active-emulsion data. The ``*_satloss``
+modes weight the diagram matching by the domain separation of the bars' creators;
+``lambda_spatial=0.0`` under the default ``spatial_mode="multiplicative"``
+reproduces the corresponding plain mode exactly, which makes it the natural
+ablation control. The fibered ``multipers`` reference lives under the separate
 ``fibered_dist_multipers`` mode so the fibered implementations can be verified to
 agree while retaining the multipers-only barcode visualizations.
 
@@ -53,35 +81,49 @@ import torch
 # public import surface stays `from coherence_dist import ...` for callers.
 # -----------------------------------------------------------------------------
 
-from gradient_dist import calc_gradient, compute_gradient_coherence
-from persistence_dist import (
+from obsolete.gradient_dist import calc_gradient, compute_gradient_coherence
+from obsolete.persistence_dist import (
     compute_persistence_coherence,
     compute_persistence_distance,
     differentiable_persistence_distance,
 )
-from persistence_dist_cubical import (
+from obsolete.persistence_dist_cubical import (
     compute_persistence_cubical_coherence,
     compute_persistence_cubical_distance,
     differentiable_persistence_cubical_distance,
 )
-from hilbert_dist import (
+from persistence_satloss import (
+    compute_persistence_satloss_coherence,
+    compute_persistence_satloss_distance,
+    differentiable_persistence_satloss_distance,
+)
+from persistence_satloss_cubical import (
+    compute_persistence_satloss_cubical_coherence,
+    compute_persistence_satloss_cubical_distance,
+    differentiable_persistence_satloss_cubical_distance,
+)
+from obsolete.hilbert_dist import (
     compute_hilbert_coherence,
     compute_hilbert_function_distance,
     compute_hilbert_image_pair,
 )
-from rank_dist import (
+from obsolete.rank_dist import (
     compute_rank_coherence,
     compute_rank_image_pair,
     compute_rank_invariant_distance,
 )
-from fibered_dist import compute_fibered_coherence, differentiable_fibered_distance
-from fibered_dist_cubical import (
+from obsolete.fibered_dist import compute_fibered_coherence, differentiable_fibered_distance
+from obsolete.fibered_dist_cubical import (
     compute_fibered_cubical_coherence,
     differentiable_fibered_cubical_distance,
 )
 from fibered_satloss import (
     compute_fibered_satloss_coherence,
     differentiable_fibered_satloss_distance,
+)
+from fibered_satloss_cubical import (
+    compute_fibered_satloss_cubical_coherence,
+    differentiable_fibered_satloss_cubical_distance,
 )
 from fibered_dist_multipers import (
     compute_fibered_barcode_distance,
@@ -769,6 +811,14 @@ COHERENCE_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     # complex of the regular grid rather than the Alpha complex of the point cloud.
     # Requires gridded coords (e.g. the 128x128 active-emulsion dataset).
     "persistence_dist_cubical": compute_persistence_cubical_coherence,
+    # Spatially-aware variant of persistence_dist: same per-field persistence
+    # diagrams, but the diagram matching is weighted by the domain separation of
+    # the bars' creators. lambda_spatial=0.0 reproduces persistence_dist exactly.
+    "persistence_satloss": compute_persistence_satloss_coherence,
+    # The same spatially-aware distance on the cubical complex of the regular grid;
+    # lambda_spatial=0.0 reproduces persistence_dist_cubical exactly. Requires
+    # gridded coords.
+    "persistence_satloss_cubical": compute_persistence_satloss_cubical_coherence,
     "hilbert_dist": compute_hilbert_coherence,
     "rank_dist": compute_rank_coherence,
     "fibered_dist": compute_fibered_coherence,
@@ -780,6 +830,10 @@ COHERENCE_REGISTRY: Dict[str, Callable[..., Dict[str, Any]]] = {
     # per-line barcode matching is weighted by the domain separation of the bars'
     # creators. lambda_spatial=0.0 reproduces fibered_dist exactly.
     "fibered_satloss": compute_fibered_satloss_coherence,
+    # The same spatially-aware distance on the cubical complex of the regular grid;
+    # lambda_spatial=0.0 reproduces fibered_dist_cubical exactly. Requires gridded
+    # coords.
+    "fibered_satloss_cubical": compute_fibered_satloss_cubical_coherence,
     "fibered_dist_multipers": compute_fibered_multipers_coherence,
 }
 

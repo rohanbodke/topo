@@ -27,10 +27,10 @@ from coherence_dist import (
     pairwise_2d_swd_matrix,
     per_channel_w2,
 )
-from fibered_dist import _fibered_distance_matrices
-from fibered_dist_cubical import _fibered_distance_matrices as _fibered_distance_matrices_cubical
-from persistence_dist import differentiable_persistence_distances
-from persistence_dist_cubical import differentiable_persistence_cubical_distances
+from fibered_satloss import _fibered_satloss_matrices
+from fibered_satloss_cubical import _fibered_satloss_matrices as _fibered_satloss_matrices_cubical
+from persistence_satloss import differentiable_persistence_satloss_distances
+from persistence_satloss_cubical import differentiable_persistence_satloss_cubical_distances
 from obs_consistency import (
     apply_endpoint_observation_consistency,
     build_pointwise_observation_maps,
@@ -214,10 +214,10 @@ class TopologicalLossConfig:
 
     ``self_weight_deg0`` / ``self_weight_deg1`` multiply the per-field
     single-parameter persistence-diagram Wasserstein distance (the
-    ``persistence_dist`` term) in degrees 0 and 1.
+    ``persistence_satloss`` term) in degrees 0 and 1.
     ``mutual_weight_deg0`` / ``mutual_weight_deg1`` multiply the pairwise
     fibered-barcode matching distance, averaged over all field pairs (the
-    ``fibered_dist`` term) in degrees 0 and 1.
+    ``fibered_satloss`` term) in degrees 0 and 1.
 
     ``channel_weights`` optionally reweights the per-field ``self`` term.
     ``include_superlevel`` averages the sublevel and superlevel (negated-field)
@@ -228,10 +228,10 @@ class TopologicalLossConfig:
     ``filtration_complex`` selects the complex both terms are built on:
 
     - ``"alpha"`` (default): the Alpha complex of the point cloud
-      (``persistence_dist`` / ``fibered_dist``), which works for any geometry.
+      (``persistence_satloss`` / ``fibered_satloss``), which works for any geometry.
     - ``"cubical"``: the cubical complex of the regular grid
-      (``persistence_dist_cubical`` / ``fibered_dist_cubical``). Requires gridded
-      ``coords``; it is the canonical choice there -- on a regular grid the
+      (``persistence_satloss_cubical`` / ``fibered_satloss_cubical``). Requires
+      gridded ``coords``; it is the canonical choice there -- on a regular grid the
       Delaunay triangulation behind the Alpha complex splits every square along an
       arbitrarily tie-broken diagonal -- and is roughly 3x faster for the mutual
       term and ~9x for the self term at 128x128.
@@ -253,6 +253,45 @@ class TopologicalLossConfig:
       distance: over training the model sees the whole family of slice directions
       instead of a fixed grid of it, at the cost of a noisier per-step gradient.
       ``fibered_line_seed`` seeds the draw so a run stays reproducible.
+
+    ``satloss_lambda_self`` / ``satloss_lambda_mutual`` set the strength of the
+    spatially-aware ("SATLoss") term in each objective, and ``satloss_mode`` how it
+    enters the matching cost. Both terms are computed by the ``*_satloss``
+    backends, which weight each bar-to-bar matching cost by the domain separation
+    of the two bars' **creators** (their birth vertices), so reproducing a feature
+    with the right persistence in the wrong place stops being free. See
+    :mod:`persistence_satloss` and :mod:`fibered_satloss` for the motivation (the
+    *ambiguous matching problem*) and the literature.
+
+    The two lambdas are separate because the terms are on different scales and
+    catch different failures: the self term is per field (a basin in the wrong
+    place), the mutual term is per field pair (manufactured cross-field structure,
+    e.g. an annulus in the weakly-constrained field placed to line up with the
+    well-constrained one). Both default to ``0.0``, which under the default
+    ``satloss_mode="multiplicative"`` makes the spatial weight the constant 1, so
+    the spatial term switches off *exactly* -- bitwise, in both value and gradient
+    -- and 0.0 is both the safe default and the ablation control for a lambda
+    sweep.
+
+    That ablation baseline is the plain **L1-ground-metric** objective, and each
+    half of it is one of the plain coherence modes exactly: ``fibered_dist`` for
+    the mutual term, ``persistence_dist`` for the self term. Both halves are
+    measured on the same ground metric and the same value scale -- the self term
+    was aligned to L1 on reference-normalized values for that reason. See the
+    :mod:`persistence_satloss` module docstring.
+
+    ``satloss_mode`` is shared by the two terms:
+
+    - ``"multiplicative"`` (default): scales the bar-to-bar cost by
+      ``1 + lambda * s``, the SATLoss reading. It reshapes *which* bars get
+      matched, but vanishes wherever the diagram cost already does, so it cannot by
+      itself penalize a perfectly reproduced feature in the wrong place.
+    - ``"additive"``: adds ``lambda * s`` instead, so it stays nonzero there. Both
+      terms use the L1 ground metric, under which this is exactly Soler's
+      geometric lifting (see the ``persistence_satloss`` module docstring).
+
+    ``s`` is the creator separation divided by the domain's bounding-box diagonal,
+    so it is ~[0, 1] and the lambdas are dataset-independent.
     """
 
     enabled: bool = False
@@ -272,6 +311,10 @@ class TopologicalLossConfig:
     fibered_line_sampling: str = "fan"
     fibered_line_seed: Optional[int] = None
 
+    satloss_lambda_self: float = 0.0
+    satloss_lambda_mutual: float = 0.0
+    satloss_mode: str = "multiplicative"
+
     use_denorm: bool = False
 
     filtration_complex: str = "alpha"
@@ -284,10 +327,31 @@ class TopologicalLossConfig:
 # The two entries are signature-compatible, so selecting one is a pure swap: the
 # ``*_cubical`` distances build the same filtration on the cubical complex of a
 # regular grid instead of the Alpha complex of the point cloud.
+#
+# Both entries are the spatially-aware ``*_satloss`` backends. At
+# ``lambda_spatial=0.0`` under ``spatial_mode="multiplicative"`` the spatial weight
+# is the constant 1, so the spatial term drops out of the cost matrices, the
+# Hungarian assignments, the distances and the gradients bitwise; there is
+# therefore no separate non-spatial code path to select.
+#
+# What 0.0 leaves is the plain **L1** objective: ``fibered_dist`` exactly for the
+# mutual term, ``persistence_dist`` exactly for the self term. Both are L1 on
+# reference-normalized values, so the two halves of the objective share a ground
+# metric and a value scale (see the :mod:`persistence_satloss` module docstring).
+# Those plain modules stay in the tree under ``src/obsolete/``, registered as the
+# evaluation-side ``persistence_dist`` / ``fibered_dist`` coherence modes.
 _TOPOLOGICAL_BACKENDS = {
-    "alpha": (differentiable_persistence_distances, _fibered_distance_matrices),
-    "cubical": (differentiable_persistence_cubical_distances, _fibered_distance_matrices_cubical),
+    "alpha": (differentiable_persistence_satloss_distances, _fibered_satloss_matrices),
+    "cubical": (
+        differentiable_persistence_satloss_cubical_distances,
+        _fibered_satloss_matrices_cubical,
+    ),
 }
+
+# How the spatial term enters the matching cost, keyed by
+# TopologicalLossConfig.satloss_mode. Validated at construction so a typo fails at
+# startup rather than deep inside the first Hungarian solve.
+_SATLOSS_MODES = ("multiplicative", "additive")
 
 # How the mutual term picks its slice lines, keyed by
 # TopologicalLossConfig.fibered_line_sampling: the fixed evenly-spaced fan, or
@@ -310,15 +374,15 @@ class TopologicalLoss(nn.Module):
     """Differentiable topological coherence objective for generated clean fields.
 
     Structurally parallel to :class:`DirectGlobalCoherenceLoss` but built from the
-    autograd-differentiable topological distances in ``persistence_dist`` and
-    ``fibered_dist``:
+    autograd-differentiable spatially-aware topological distances in
+    ``persistence_satloss`` and ``fibered_satloss``:
 
     ``self``
         Per-field single-parameter persistence-diagram Wasserstein distance
-        (:func:`differentiable_persistence_distance`), in degrees 0 and 1.
+        (:func:`differentiable_persistence_satloss_distances`), in degrees 0 and 1.
     ``mutual``
         Pairwise fibered-barcode matching distance, averaged over field pairs
-        (:func:`_fibered_distance_matrices`), in degrees 0 and 1.
+        (:func:`_fibered_satloss_matrices`), in degrees 0 and 1.
 
     Both terms depend on the point cloud, so ``forward`` additionally takes the
     ``coords`` of the evaluated points. A flow-matching model can be trained on the
@@ -333,6 +397,12 @@ class TopologicalLoss(nn.Module):
     ``cfg.fibered_line_sampling`` selects the slice lines of the mutual term:
     the fixed evenly-spaced fan, or ``cfg.fibered_num_directions`` fibers drawn
     at random on every call from the generator seeded here.
+
+    ``cfg.satloss_lambda_self`` / ``cfg.satloss_lambda_mutual`` set how strongly
+    each term penalizes matching bars whose creators are far apart in the domain.
+    Leaving both at their ``0.0`` default drops the spatial term bitwise, leaving
+    the plain non-spatial L1 objective (``fibered_dist`` for the mutual term,
+    ``persistence_dist`` for the self term).
     """
 
     def __init__(self, cfg: TopologicalLossConfig) -> None:
@@ -349,7 +419,20 @@ class TopologicalLoss(nn.Module):
                 f"Unknown fibered_line_sampling '{cfg.fibered_line_sampling}'. "
                 f"Available: {sorted(_FIBERED_LINE_SAMPLINGS)}."
             )
+        satloss_mode = str(getattr(cfg, "satloss_mode", "multiplicative")).lower()
+        if satloss_mode not in _SATLOSS_MODES:
+            raise ValueError(
+                f"Unknown satloss_mode '{cfg.satloss_mode}'. "
+                f"Available: {sorted(_SATLOSS_MODES)}."
+            )
+        # A negative lambda would let the multiplicative weight turn the matching
+        # cost negative, which makes the assignment meaningless rather than merely
+        # badly tuned; reject it here instead of returning a nonsense distance.
+        for name in ("satloss_lambda_self", "satloss_lambda_mutual"):
+            if float(getattr(cfg, name, 0.0)) < 0.0:
+                raise ValueError(f"{name} must be non-negative, got {getattr(cfg, name)}.")
         self.cfg = cfg
+        self._satloss_mode = satloss_mode
         self._persistence_distances, self._fibered_matrices = _TOPOLOGICAL_BACKENDS[complex_kind]
         # One generator for the whole run: the fibers are re-drawn from it on every
         # call, so the sequence of line sets is reproducible from the seed alone.
@@ -399,17 +482,21 @@ class TopologicalLoss(nn.Module):
         """Channel-reduced persistence distance per requested degree.
 
         Both degrees share a single lower-star reduction per field (see
-        :func:`differentiable_persistence_distances`), so requesting ``(0, 1)`` is
-        roughly the cost of one degree rather than two.
+        :func:`differentiable_persistence_satloss_distances`), so requesting
+        ``(0, 1)`` is roughly the cost of one degree rather than two.
         """
         cfg = self.cfg
         dims = tuple(int(d) for d in dims)
+        spatial = dict(
+            lambda_spatial=float(cfg.satloss_lambda_self),
+            spatial_mode=self._satloss_mode,
+        )
         per_ch = self._persistence_distances(
-            x_gen_b, x_ref_b, coords_b, dims, order=float(cfg.persistence_order)
+            x_gen_b, x_ref_b, coords_b, dims, order=float(cfg.persistence_order), **spatial
         )
         if cfg.include_superlevel:
             per_ch_sup = self._persistence_distances(
-                -x_gen_b, -x_ref_b, coords_b, dims, order=float(cfg.persistence_order)
+                -x_gen_b, -x_ref_b, coords_b, dims, order=float(cfg.persistence_order), **spatial
             )
             per_ch = {d: 0.5 * (per_ch[d] + per_ch_sup[d]) for d in dims}
         return {d: self._reduce_channels(per_ch[d]) for d in dims}
@@ -420,7 +507,7 @@ class TopologicalLoss(nn.Module):
         """Off-diagonal-mean fibered matching distance per requested degree.
 
         Both degrees share a single lower-star reduction per slice line (see
-        :func:`_fibered_distance_matrices`), so requesting ``(0, 1)`` is roughly the
+        :func:`_fibered_satloss_matrices`), so requesting ``(0, 1)`` is roughly the
         cost of one degree rather than two. With random line sampling the sublevel
         and superlevel passes draw their own fibers, exactly as separate batch items
         do -- both are unbiased for their own term, and the average over the batch
@@ -428,15 +515,19 @@ class TopologicalLoss(nn.Module):
         """
         cfg = self.cfg
         degrees = tuple(int(d) for d in degrees)
+        spatial = dict(
+            lambda_spatial=float(cfg.satloss_lambda_mutual),
+            spatial_mode=self._satloss_mode,
+        )
         sub = self._fibered_matrices(
             x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees,
-            superlevel=False, rng=self._line_rng,
+            superlevel=False, rng=self._line_rng, **spatial,
         )
         values = {d: _offdiag_mean_scalar(sub[d]) for d in degrees}
         if cfg.include_superlevel:
             sup = self._fibered_matrices(
                 x_gen_b, x_ref_b, coords_b, int(cfg.fibered_num_directions), degrees,
-                superlevel=True, rng=self._line_rng,
+                superlevel=True, rng=self._line_rng, **spatial,
             )
             values = {d: 0.5 * (values[d] + _offdiag_mean_scalar(sup[d])) for d in degrees}
         return values

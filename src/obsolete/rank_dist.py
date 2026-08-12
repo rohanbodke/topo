@@ -35,7 +35,8 @@ import multipers as mp
 from multipers import Slicer
 from multipers.slicer import _rank_from_slicer
 
-from coherence_common import _offdiag_mean, _regular_grid, compute_simplex_tree
+from coherence_common import _offdiag_mean, compute_simplex_tree
+from obsolete.coherence_common_obsolete import _regular_grid
 
 
 def _delta_steps_from_fraction(delta: float, resolution: int) -> int:
